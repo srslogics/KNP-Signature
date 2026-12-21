@@ -90,3 +90,53 @@ test('ledger switches to receivable and payable columns from the cutover', async
   assert.equal(fields.ledgerBody.children[0].children.length,9);
   assert.equal(fields.partySummary.children[0].children[0].innerText,'Opening Receivable');
 });
+
+test("network failures never replay writes, GETs can recover", async () => {
+  let calls = 0;
+  const app = context({window:{}, fetch:async () => {
+    if (++calls === 1) throw new Error("network");
+    return {ok:true};
+  }});
+  vm.runInContext(source("api"), app);
+  app.wait = async () => {};
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    calls = 0;
+    await assert.rejects(app.fetchWithRetry("/test", {method}), /network/);
+    assert.equal(calls, 1);
+  }
+  calls = 0;
+  assert.ok((await app.fetchWithRetry("/test", {})).ok);
+  assert.equal(calls, 2);
+});
+
+test("cached reports follow outlet, user, and subsequent writes", async () => {
+  const values = {};
+  let counter = 0;
+  const app = context({window:{}, localStorage:{getItem:k=>values[k]},
+    document:{getElementById:()=>null}, fetch:async()=>({ok:true,json:async()=>++counter})});
+  vm.runInContext(source("api"), app);
+  const read = () => app.apiCall("/daily-sheet", "GET", null, {}, {cache:true});
+  assert.equal(await read(), 1);
+  assert.equal(await read(), 1);
+  values.STOCKPILOT_SELECTED_OUTLET_ID = "second";
+  assert.equal(await read(), 2);
+  values.STOCKPILOT_AUTH_TOKEN = "other";
+  assert.equal(await read(), 3);
+  await app.apiCall("/entries/payment", "POST");
+  assert.equal(await read(), 5);
+});
+
+test("offline sync keeps other outlets and newly queued bills", async () => {
+  let queue = [{id:"local-1",outlet_id:"one",request_id:"key"}, {id:"local-2",outlet_id:"two"}];
+  const app = context({navigator:{onLine:true},getSelectedOutletId:()=>"one",
+    localStorage:{getItem:()=>JSON.stringify(queue),setItem:(_,v)=>{queue=JSON.parse(v);}},
+    apiCall:async (_,method,body)=>{
+      assert.equal(JSON.parse(body).request_id,"key");
+      queue.push({id:"local-3",outlet_id:"one"});
+      return {bill:{id:"key"}};
+    }});
+  vm.runInContext(source("retail"), app);
+  for (const fn of ["renderRetailOfflineBanner","loadRetailBills","refreshRetailBillNumber","loadDressedStock"]) app[fn]=()=>{};
+  await app.syncPendingRetailBills(true);
+  assert.deepEqual(queue.map(b=>b.id),["local-2","local-3"]);
+});

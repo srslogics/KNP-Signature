@@ -52,6 +52,8 @@ def ledger_today():
 
 
 def ledger_range_error(start, end, party_id=None):
+    if start and end and start > end:
+        return "Start date cannot be after end date"
     if party_id in PENDING_PARTY_IDS:
         return None
     effective_end = end or ledger_today()
@@ -62,7 +64,8 @@ def ledger_range_error(start, end, party_id=None):
 
 def safe_create_index(conn, sql: str):
     try:
-        conn.execute(text(sql))
+        with conn.begin_nested():
+            conn.execute(text(sql))
     except OperationalError as e:
         message = str(e).lower()
         if "deadlock detected" in message:
@@ -229,8 +232,6 @@ def ensure_database_schema():
         conn.execute(text("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS quantity NUMERIC"))
         conn.execute(text("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS bill_number VARCHAR"))
         conn.execute(text("UPDATE transactions SET source_ref = '' WHERE source_ref IS NULL"))
-        conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS line_type VARCHAR NOT NULL DEFAULT 'STANDARD'"))
-        conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS source_item_type VARCHAR"))
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS users (
                 id UUID PRIMARY KEY,
@@ -291,14 +292,19 @@ def ensure_database_schema():
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions (user_id)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_document_number_counters_outlet_date ON document_number_counters (outlet_id, target_date)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_shortcuts_outlet_line_type ON retail_shortcuts (outlet_id, line_type)")
-        conn.execute(text("ALTER TABLE transactions DROP CONSTRAINT IF EXISTS unique_txn"))
+
         conn.execute(text("""
             DO $$
             BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conrelid = 'transactions'::regclass
+                    AND conname = 'unique_txn'
+                    AND pg_get_constraintdef(oid) <> 'UNIQUE (date, outlet_id, party_id, weight, rate, type, category, item_type, bill_number, source_ref)'
+                ) THEN
+                    ALTER TABLE transactions DROP CONSTRAINT unique_txn;
+                END IF;
                 IF NOT EXISTS (
-                    SELECT 1
-                    FROM pg_constraint
-                    WHERE conname = 'unique_txn'
+                    SELECT 1 FROM pg_constraint WHERE conrelid = 'transactions'::regclass AND conname = 'unique_txn'
                 ) THEN
                     ALTER TABLE transactions
                     ADD CONSTRAINT unique_txn UNIQUE (date, outlet_id, party_id, weight, rate, type, category, item_type, bill_number, source_ref);
@@ -312,9 +318,6 @@ def ensure_database_schema():
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_outlet_date ON transactions (outlet_id, date)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_party_alias_normalized ON party_aliases (normalized_alias)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_daily_stock_date ON daily_stock (date)")
-        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bills_date ON retail_bills (date)")
-        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bill_items_bill_id ON retail_bill_items (bill_id)")
-        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_payment_receipts_date ON payment_receipts (date)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_user_outlet_access_user ON user_outlet_access (user_id)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_user_outlet_access_outlet ON user_outlet_access (outlet_id)")
         conn.execute(text("""
@@ -449,6 +452,11 @@ def ensure_database_schema():
         conn.execute(text("ALTER TABLE daily_item_stock DROP CONSTRAINT IF EXISTS unique_daily_item_stock"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_item_stock_outlet_date_type ON daily_item_stock (date, outlet_id, item_type)"))
 
+        conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS line_type VARCHAR NOT NULL DEFAULT 'STANDARD'"))
+        conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS source_item_type VARCHAR"))
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bills_date ON retail_bills (date)")
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bill_items_bill_id ON retail_bill_items (bill_id)")
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_payment_receipts_date ON payment_receipts (date)")
         default_outlet = conn.execute(text("SELECT id FROM outlets ORDER BY created_at ASC LIMIT 1")).scalar()
         if not default_outlet:
             default_outlet = str(uuid4())
@@ -482,7 +490,7 @@ def ensure_outlet_access_defaults():
                     models.UserOutletAccess.user_id == user.id
                 ).all()
             }
-            required_outlets = all_outlets if role == ROLE_OWNER else [default_outlet]
+            required_outlets = all_outlets if role == ROLE_OWNER else ([] if existing_ids else [default_outlet])
             for outlet in required_outlets:
                 if str(outlet.id) in existing_ids:
                     continue
@@ -821,6 +829,8 @@ def auth_create_user(payload: dict = Body(...), db: Session = Depends(get_db), u
         return {"error": "Username must be at least 3 characters"}
     if len(password) < 4:
         return {"error": "Password must be at least 4 characters"}
+    if not isinstance(outlet_ids, list):
+        return {"error": "Choose valid active outlets"}
     if role not in [ROLE_OWNER, ROLE_STAFF]:
         return {"error": "Role must be OWNER or STAFF"}
     existing = db.query(models.User).filter(func.lower(models.User.username) == username.lower()).first()
@@ -850,6 +860,12 @@ def auth_create_user(payload: dict = Body(...), db: Session = Depends(get_db), u
         else:
             default_outlet = get_default_outlet(db)
             assigned = [default_outlet]
+
+    if role == ROLE_STAFF and outlet_ids and (
+        len(assigned) != len(set(map(str, outlet_ids)))
+    ):
+        db.rollback()
+        return {"error": "Choose valid active outlets"}
 
     for outlet in assigned:
         db.add(models.UserOutletAccess(id=uuid4(), user_id=new_user.id, outlet_id=outlet.id))
@@ -906,7 +922,9 @@ def save_retail_shortcut(
     line_type = str(payload.get("line_type") or "STANDARD").strip().upper() or "STANDARD"
     source_item_type = resolve_stock_source_type(name, payload.get("source_item_type") or "")
     unit = "KGS" if line_type == "DRESSED" else (str(payload.get("unit") or "KGS").strip().upper() or "KGS")
-    rate = Decimal(str(payload.get("rate") or 0))
+    rate = parse_decimal(payload.get("rate"))
+    if rate < 0:
+        return {"error": "Shortcut rate cannot be negative"}
 
     if not name:
         return {"error": "Enter shortcut item name"}
@@ -923,7 +941,9 @@ def save_retail_shortcut(
                 models.RetailShortcut.outlet_id == current_outlet.id
             ).first()
         except ValueError:
-            shortcut = None
+            return {"error": "Invalid shortcut ID"}
+        if shortcut is None:
+            return {"error": "Shortcut not found in selected outlet"}
 
     duplicate_query = db.query(models.RetailShortcut).filter(
         models.RetailShortcut.outlet_id == current_outlet.id,
@@ -1009,6 +1029,8 @@ def create_outlet(payload: dict = Body(...), db: Session = Depends(get_db), user
     if existing:
         return {"error": "Outlet already exists"}
 
+    if code and db.query(models.Outlet).filter(func.lower(models.Outlet.code) == code.lower()).first():
+        return {"error": "Outlet code already exists"}
     outlet = models.Outlet(id=uuid4(), name=name, code=code, is_active="true")
     db.add(outlet)
     db.flush()
@@ -1052,7 +1074,11 @@ def normalize_party_name(name: str) -> str:
 
 def parse_input_date(value: str):
     try:
-        return pd.to_datetime(value).date()
+        raw = str(value).strip()
+        if not raw or raw.isdigit():
+            return None
+        parsed = pd.to_datetime(raw, dayfirst=not raw[:4].isdigit())
+        return None if pd.isna(parsed) else parsed.date()
     except Exception:
         return None
 
@@ -2133,9 +2159,12 @@ def parse_decimal(value, default="0"):
         return Decimal(default)
 
     try:
-        return Decimal(str(value).strip())
-    except Exception:
-        return Decimal(default)
+        number = Decimal(str(value).strip())
+        if number.is_finite():
+            return number
+    except ArithmeticError:
+        pass
+    raise HTTPException(status_code=422, detail="Enter a valid finite number")
 
 
 def serialize_dressed_stock_entry(entry):
@@ -2244,6 +2273,8 @@ def recompute_dressed_stock_remaining(db: Session, target_date, outlet_id=None):
     if not target_date:
         return
 
+    # SessionLocal disables autoflush. Include pending bill lines and cuts in the totals.
+    db.flush()
     entries_query = db.query(models.DressedStockEntry).filter(
         models.DressedStockEntry.date == target_date
     )
@@ -2262,6 +2293,7 @@ def recompute_dressed_stock_remaining(db: Session, target_date, outlet_id=None):
         entry.remaining_dressed_weight = base_weight if base_weight > 0 else Decimal("0")
 
     total_dressed_sold_query = db.query(
+        models.RetailBillItem.source_item_type, models.RetailBillItem.item_name,
         func.coalesce(func.sum(models.RetailBillItem.weight), 0)
     ).join(
         models.RetailBill,
@@ -2272,16 +2304,19 @@ def recompute_dressed_stock_remaining(db: Session, target_date, outlet_id=None):
     )
     if outlet_id:
         total_dressed_sold_query = total_dressed_sold_query.filter(models.RetailBill.outlet_id == outlet_id)
-    total_dressed_sold = total_dressed_sold_query.scalar()
+    sold_by_source = {}
+    for source, name, weight in total_dressed_sold_query.group_by(
+        models.RetailBillItem.source_item_type, models.RetailBillItem.item_name
+    ).all():
+        item = normalize_source(source or name)
+        sold_by_source[item] = sold_by_source.get(item, Decimal(0)) + weight
 
-    remaining_required = Decimal(total_dressed_sold or 0)
     for entry in entries:
-        if remaining_required <= 0:
-            break
-        available_weight = Decimal(entry.remaining_dressed_weight or 0)
-        used_weight = min(available_weight, remaining_required)
-        entry.remaining_dressed_weight = available_weight - used_weight
-        remaining_required -= used_weight
+        item = normalize_source(entry.item_name)
+        required = sold_by_source.get(item, Decimal(0))
+        used = min(entry.remaining_dressed_weight, required)
+        entry.remaining_dressed_weight -= used
+        sold_by_source[item] = required - used
 
 
 def merge_party_type(existing_type: str | None, new_type: str | None):
@@ -2427,7 +2462,7 @@ def get_optional_row_value(row, candidates):
 
 def resolve_upload_date(row, date_col, fallback_date):
     if date_col and date_col in row.index and not pd.isna(row[date_col]):
-        return pd.to_datetime(row[date_col], dayfirst=True).date()
+        return parse_input_date(row[date_col])
 
     return fallback_date
 
@@ -2439,7 +2474,7 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one vendor row"}
 
     inserted = 0
@@ -2457,7 +2492,7 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
             weight = parse_decimal(row.get("kgs", row.get("weight")))
             rate = parse_decimal(row.get("rate_per_kg", row.get("rate")))
 
-            if not party_name or not item_type or weight <= 0 or rate <= 0 or quantity < 0:
+            if not party_name or not item_type or weight <= 0 or rate <= 0 or quantity < 0 or quantity % 1:
                 skipped += 1
                 row_error(errors, index, "Enter vendor, hen type, valid NAG, kg, and rate")
                 continue
@@ -2514,7 +2549,7 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one dealer row"}
 
     inserted = 0
@@ -2534,14 +2569,14 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
             transport_mortality_nag = parse_decimal(row.get("transport_mortality_nag"))
             transport_mortality_weight = parse_decimal(row.get("transport_mortality_weight"))
 
-            if not party_name or not item_type or weight <= 0 or rate <= 0 or quantity < 0:
+            if not party_name or not item_type or weight <= 0 or rate <= 0 or quantity < 0 or quantity % 1:
                 skipped += 1
                 row_error(errors, index, "Enter dealer, hen type, valid NAG, kg, and rate")
                 continue
 
-            if transport_mortality_nag < 0 or transport_mortality_weight < 0:
+            if transport_mortality_nag < 0 or transport_mortality_weight < 0 or transport_mortality_nag % 1:
                 skipped += 1
-                row_error(errors, index, "Transport mortality NAG and kg cannot be negative")
+                row_error(errors, index, "Enter whole transport mortality NAG and non-negative kg and NAG")
                 continue
 
             party_id = get_or_create_party(db, party_name, "DEALER", seen_aliases)
@@ -2637,7 +2672,7 @@ def create_payment_entries(payload: dict = Body(...), input_date: str = None, db
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one payment row"}
 
     inserted = 0
@@ -2705,7 +2740,7 @@ def create_mortality_entries(payload: dict = Body(...), input_date: str = None, 
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one mortality row"}
 
     inserted = 0
@@ -2724,7 +2759,7 @@ def create_mortality_entries(payload: dict = Body(...), input_date: str = None, 
                 row_error(errors, index, "Enter hen type")
                 continue
 
-            if quantity < 0 or weight < 0:
+            if quantity < 0 or weight < 0 or quantity % 1:
                 skipped += 1
                 row_error(errors, index, "NAG and weight cannot be negative")
                 continue
@@ -2785,7 +2820,7 @@ def create_opening_balance_entries(payload: dict = Body(...), input_date: str = 
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one opening balance row"}
 
     inserted = 0
@@ -2860,7 +2895,7 @@ def create_opening_stock_entries(payload: dict = Body(...), input_date: str = No
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one opening stock row"}
 
     inserted = 0
@@ -2874,7 +2909,7 @@ def create_opening_stock_entries(payload: dict = Body(...), input_date: str = No
             opening_quantity = parse_decimal(row.get("opening_nag", row.get("nag", row.get("quantity"))))
             opening_weight = parse_decimal(row.get("opening_kgs", row.get("kgs", row.get("weight"))))
 
-            if not item_type or opening_weight < 0 or opening_quantity < 0:
+            if not item_type or opening_weight < 0 or opening_quantity < 0 or opening_quantity % 1:
                 skipped += 1
                 row_error(errors, index, "Enter hen type, valid opening NAG, and opening kg")
                 continue
@@ -2912,7 +2947,7 @@ def create_opening_stock_entries(payload: dict = Body(...), input_date: str = No
 
 
 @app.post("/upload/vendor")
-def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db)):
+def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
 
     import io
     import hashlib
@@ -2920,10 +2955,14 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
     filename = (file.filename or "").lower()
     contents = file.file.read()
 
-    # --- File hash (duplicate file protection) ---
-    file_hash = hashlib.sha256(contents).hexdigest()
+    # Keep old file hashes readable while separating new uploads by outlet and type.
+    raw_hash = hashlib.sha256(contents).hexdigest()
+    file_hash = hashlib.sha256(f"{current_outlet.id}:vendor:{raw_hash}".encode()).hexdigest()
 
-    existing_file = db.query(models.UploadedFile).filter_by(file_hash=file_hash).first()
+    existing_file = db.query(models.UploadedFile).filter(
+        models.UploadedFile.outlet_id == current_outlet.id,
+        models.UploadedFile.file_hash.in_([raw_hash, file_hash])
+    ).first()
     if existing_file:
         return {"error": "File already uploaded"}
 
@@ -2998,9 +3037,9 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
                 continue
 
             party_name = str(row[party_col]).strip()
-            weight = float(row[weight_col])
-            rate = float(row[rate_col])
-            quantity = Decimal(str(float(row[quantity_col]))) if quantity_col and not pd.isna(row[quantity_col]) else None
+            weight = parse_decimal(row[weight_col])
+            rate = parse_decimal(row[rate_col])
+            quantity = parse_decimal(row[quantity_col]) if quantity_col and not pd.isna(row[quantity_col]) else None
             date = resolve_upload_date(row, date_col, fallback_date)
             if not date:
                 skipped += 1
@@ -3008,9 +3047,9 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
                 continue
             item_type = normalize_source(row[item_col])
             category = get_optional_row_value(row, ["CATEGORY"])
-            if weight <= 0 or rate <= 0 or (quantity is not None and quantity < 0):
+            if weight <= 0 or rate <= 0 or (quantity is not None and (quantity < 0 or quantity % 1)):
                 skipped += 1
-                row_error(errors, row_number, "NAG cannot be negative. KG and rate must be greater than zero")
+                row_error(errors, row_number, "Enter a non-negative whole NAG and positive kg and rate")
                 continue
 
             # --- Party mapping ---
@@ -3018,6 +3057,7 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
 
             # --- Duplicate check ---
             existing_txn = db.query(models.Transaction).filter_by(
+                outlet_id=current_outlet.id,
                 date=date,
                 party_id=party_id,
                 weight=weight,
@@ -3035,6 +3075,7 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
 
             # --- Create sale transaction ---
             txn = models.Transaction(
+                outlet_id=current_outlet.id,
                 date=date,
                 party_id=party_id,
                 type="SALE",
@@ -3044,7 +3085,7 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
                 weight=weight,
                 rate=rate,
                 amount=weight * rate,
-                payment_mode="NA"
+                payment_mode=get_optional_row_value(row, ["PAYMENT_MODE", "PAYMENT MODE"]) or "NA"
             )
 
             db.add(txn)
@@ -3063,6 +3104,7 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
             return upload_result(inserted, skipped, errors, {"preview_mode": True})
 
         file_record = models.UploadedFile(
+            outlet_id=current_outlet.id,
             file_hash=file_hash,
             file_type="vendor"
         )
@@ -3076,7 +3118,7 @@ def upload_vendor(file: UploadFile = File(...), preview: bool = False, input_dat
     return upload_result(inserted, skipped, errors)
 
 @app.post("/upload/dealer")
-def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db)):
+def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
 
     import io
     import hashlib
@@ -3085,9 +3127,13 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
     contents = file.file.read()
 
     # --- File hash protection ---
-    file_hash = hashlib.sha256(contents).hexdigest()
+    raw_hash = hashlib.sha256(contents).hexdigest()
+    file_hash = hashlib.sha256(f"{current_outlet.id}:dealer:{raw_hash}".encode()).hexdigest()
 
-    existing_file = db.query(models.UploadedFile).filter_by(file_hash=file_hash).first()
+    existing_file = db.query(models.UploadedFile).filter(
+        models.UploadedFile.outlet_id == current_outlet.id,
+        models.UploadedFile.file_hash.in_([raw_hash, file_hash])
+    ).first()
     if existing_file:
         return {"error": "File already uploaded"}
 
@@ -3123,7 +3169,6 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
     if error:
         return error
 
-    bill_number_col = get_first_existing_column(df, ["BILL_NO", "BILL NO", "BILL_NUMBER", "BILL NUMBER", "INVOICE_NO", "INVOICE NO"])
 
     item_col, error = require_column(df, ["HEN_TYPE", "HEN TYPE", "ITEM", "TYPE"], "HEN TYPE")
     if error:
@@ -3171,18 +3216,18 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
             party_name = str(row[party_col]).strip()
             bill_number = get_optional_row_value(row, ["BILL_NO", "BILL NO", "BILL_NUMBER", "BILL NUMBER", "INVOICE_NO", "INVOICE NO"])
             item_type = normalize_source(row[item_col])
-            weight = float(row[weight_col])
-            rate = float(row[rate_col])
-            quantity = Decimal(str(float(row[quantity_col]))) if quantity_col and not pd.isna(row[quantity_col]) else None
+            weight = parse_decimal(row[weight_col])
+            rate = parse_decimal(row[rate_col])
+            quantity = parse_decimal(row[quantity_col]) if quantity_col and not pd.isna(row[quantity_col]) else None
             date = resolve_upload_date(row, date_col, fallback_date)
             if not date:
                 skipped += 1
                 row_error(errors, row_number, "Invalid or missing date")
                 continue
 
-            if weight <= 0 or rate <= 0 or (quantity is not None and quantity < 0):
+            if weight <= 0 or rate <= 0 or (quantity is not None and (quantity < 0 or quantity % 1)):
                 skipped += 1
-                row_error(errors, row_number, "NAG cannot be negative. KG and rate must be greater than zero")
+                row_error(errors, row_number, "Enter a non-negative whole NAG and positive kg and rate")
                 continue
 
             # --- Party mapping ---
@@ -3190,6 +3235,7 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
 
             # --- Duplicate check (CORRECT TYPE) ---
             existing_txn = db.query(models.Transaction).filter_by(
+                outlet_id=current_outlet.id,
                 date=date,
                 party_id=party_id,
                 weight=weight,
@@ -3208,6 +3254,7 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
 
             # --- Create purchase transaction ---
             txn = models.Transaction(
+                outlet_id=current_outlet.id,
                 date=date,
                 party_id=party_id,
                 type="PURCHASE",
@@ -3217,7 +3264,7 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
                 weight=weight,
                 rate=rate,
                 amount=weight * rate,
-                payment_mode="NA",
+                payment_mode=get_optional_row_value(row, ["PAYMENT_MODE", "PAYMENT MODE"]) or "NA",
                 bill_number=bill_number
             )
 
@@ -3237,6 +3284,7 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
             return upload_result(inserted, skipped, errors, {"preview_mode": True})
 
         file_record = models.UploadedFile(
+            outlet_id=current_outlet.id,
             file_hash=file_hash,
             file_type="dealer"
         )
@@ -3251,16 +3299,20 @@ def upload_dealer(file: UploadFile = File(...), preview: bool = False, input_dat
 
 
 @app.post("/upload/payment")
-def upload_payment(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db)):
+def upload_payment(file: UploadFile = File(...), preview: bool = False, input_date: str = None, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
 
     import io
     import hashlib
 
     filename = (file.filename or "").lower()
     contents = file.file.read()
-    file_hash = hashlib.sha256(contents).hexdigest()
+    raw_hash = hashlib.sha256(contents).hexdigest()
+    file_hash = hashlib.sha256(f"{current_outlet.id}:payment:{raw_hash}".encode()).hexdigest()
 
-    existing_file = db.query(models.UploadedFile).filter_by(file_hash=file_hash).first()
+    existing_file = db.query(models.UploadedFile).filter(
+        models.UploadedFile.outlet_id == current_outlet.id,
+        models.UploadedFile.file_hash.in_([raw_hash, file_hash])
+    ).first()
     if existing_file:
         return {"error": "File already uploaded"}
 
@@ -3311,7 +3363,7 @@ def upload_payment(file: UploadFile = File(...), preview: bool = False, input_da
                 continue
 
             party_name = str(row["PARTY"]).strip()
-            amount = Decimal(str(float(row["AMOUNT"])))
+            amount = parse_decimal(row["AMOUNT"])
             target_date = resolve_upload_date(row, date_col, fallback_date)
             if not target_date:
                 skipped += 1
@@ -3328,6 +3380,7 @@ def upload_payment(file: UploadFile = File(...), preview: bool = False, input_da
             party_id = get_or_create_party(db, party_name, "BOTH", seen_aliases)
 
             existing_payment = db.query(models.Transaction).filter_by(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 party_id=party_id,
                 type="PAYMENT",
@@ -3342,6 +3395,7 @@ def upload_payment(file: UploadFile = File(...), preview: bool = False, input_da
                 continue
 
             txn = models.Transaction(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 party_id=party_id,
                 type="PAYMENT",
@@ -3365,6 +3419,7 @@ def upload_payment(file: UploadFile = File(...), preview: bool = False, input_da
             return upload_result(inserted, skipped, errors, {"preview_mode": True})
 
         file_record = models.UploadedFile(
+            outlet_id=current_outlet.id,
             file_hash=file_hash,
             file_type="payment"
         )
@@ -3379,16 +3434,20 @@ def upload_payment(file: UploadFile = File(...), preview: bool = False, input_da
 
 
 @app.post("/upload/opening-balance")
-def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, db: Session = Depends(get_db)):
+def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
 
     import io
     import hashlib
 
     filename = (file.filename or "").lower()
     contents = file.file.read()
-    file_hash = hashlib.sha256(contents).hexdigest()
+    raw_hash = hashlib.sha256(contents).hexdigest()
+    file_hash = hashlib.sha256(f"{current_outlet.id}:opening_balance:{raw_hash}".encode()).hexdigest()
 
-    existing_file = db.query(models.UploadedFile).filter_by(file_hash=file_hash).first()
+    existing_file = db.query(models.UploadedFile).filter(
+        models.UploadedFile.outlet_id == current_outlet.id,
+        models.UploadedFile.file_hash.in_([raw_hash, file_hash])
+    ).first()
     if existing_file:
         return {"error": "File already uploaded"}
 
@@ -3445,8 +3504,10 @@ def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, 
                 continue
 
             party_name = str(row[party_col]).strip()
-            amount = Decimal(str(float(row[amount_col])))
-            target_date = pd.to_datetime(row[date_col], dayfirst=True).date()
+            amount = parse_decimal(row[amount_col])
+            target_date = parse_input_date(row[date_col])
+            if not target_date:
+                raise ValueError("Invalid or missing date")
             balance_type = str(row[balance_type_col]).strip().upper()
 
             if balance_type in ["RECEIVABLE", "RECEIVE", "CUSTOMER", "VENDOR"]:
@@ -3468,6 +3529,7 @@ def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, 
             party_id = get_or_create_party(db, party_name, party_type, seen_aliases)
 
             existing_opening = db.query(models.Transaction).filter_by(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 party_id=party_id,
                 type="OPENING",
@@ -3480,6 +3542,7 @@ def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, 
                 continue
 
             txn = models.Transaction(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 party_id=party_id,
                 type="OPENING",
@@ -3503,6 +3566,7 @@ def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, 
             return upload_result(inserted, skipped, errors, {"preview_mode": True})
 
         file_record = models.UploadedFile(
+            outlet_id=current_outlet.id,
             file_hash=file_hash,
             file_type="opening_balance"
         )
@@ -3516,16 +3580,20 @@ def upload_opening_balance(file: UploadFile = File(...), preview: bool = False, 
 
 
 @app.post("/upload/opening-stock")
-def upload_opening_stock(file: UploadFile = File(...), preview: bool = False, db: Session = Depends(get_db)):
+def upload_opening_stock(file: UploadFile = File(...), preview: bool = False, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
 
     import io
     import hashlib
 
     filename = (file.filename or "").lower()
     contents = file.file.read()
-    file_hash = hashlib.sha256(contents).hexdigest()
+    raw_hash = hashlib.sha256(contents).hexdigest()
+    file_hash = hashlib.sha256(f"{current_outlet.id}:opening_stock:{raw_hash}".encode()).hexdigest()
 
-    existing_file = db.query(models.UploadedFile).filter_by(file_hash=file_hash).first()
+    existing_file = db.query(models.UploadedFile).filter(
+        models.UploadedFile.outlet_id == current_outlet.id,
+        models.UploadedFile.file_hash.in_([raw_hash, file_hash])
+    ).first()
     if existing_file:
         return {"error": "File already uploaded"}
 
@@ -3580,17 +3648,20 @@ def upload_opening_stock(file: UploadFile = File(...), preview: bool = False, db
                 row_error(errors, row_number, "Missing hen type or opening kg")
                 continue
 
-            target_date = pd.to_datetime(row[date_col], dayfirst=True).date()
+            target_date = parse_input_date(row[date_col])
+            if not target_date:
+                raise ValueError("Invalid or missing date")
             item_type = normalize_source(row[item_col])
-            opening_weight = Decimal(str(float(row[weight_col])))
-            opening_quantity = Decimal(str(float(row[quantity_col]))) if quantity_col and not pd.isna(row[quantity_col]) else None
+            opening_weight = parse_decimal(row[weight_col])
+            opening_quantity = parse_decimal(row[quantity_col]) if quantity_col and not pd.isna(row[quantity_col]) else None
 
-            if not item_type or opening_weight < 0 or (opening_quantity is not None and opening_quantity < 0):
+            if not item_type or opening_weight < 0 or (opening_quantity is not None and (opening_quantity < 0 or opening_quantity % 1)):
                 skipped += 1
                 row_error(errors, row_number, "Invalid hen type, opening kg, or opening NAG")
                 continue
 
             existing_stock = db.query(models.ItemOpeningStock).filter_by(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 item_type=item_type
             ).first()
@@ -3601,6 +3672,7 @@ def upload_opening_stock(file: UploadFile = File(...), preview: bool = False, db
                 continue
 
             db.add(models.ItemOpeningStock(
+                outlet_id=current_outlet.id,
                 date=target_date,
                 item_type=item_type,
                 opening_quantity=opening_quantity,
@@ -3620,6 +3692,7 @@ def upload_opening_stock(file: UploadFile = File(...), preview: bool = False, db
             return upload_result(inserted, skipped, errors, {"preview_mode": True})
 
         file_record = models.UploadedFile(
+            outlet_id=current_outlet.id,
             file_hash=file_hash,
             file_type="opening_stock"
         )
@@ -3869,7 +3942,7 @@ def list_party_directory(name: str | None = None, db: Session = Depends(get_db))
 @app.post("/party-directory")
 def save_party_directory(payload: dict = Body(...), db: Session = Depends(get_db)):
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one party"}
 
     inserted = 0
@@ -4106,7 +4179,7 @@ def export_report(
     file_format = file_format.lower().strip()
     start, end = parse_report_dates(start_date, end_date)
 
-    if (start_date and not start) or (end_date and not end):
+    if (start_date and not start) or (end_date and not end) or (start and end and start > end):
         return {"error": "Invalid date format"}
 
     if report_type == "inventory" and scope["mode"] == "all":
@@ -4516,7 +4589,7 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
 def top_debtors(start_date: str | None = None, end_date: str | None = None, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
     start = parse_input_date(start_date) if start_date else None
     end = parse_input_date(end_date) if end_date else None
-    if (start_date and not start) or (end_date and not end):
+    if (start_date and not start) or (end_date and not end) or (start and end and start > end):
         return {"error": "Invalid date format"}
 
     as_of = end or ledger_today()
@@ -4614,8 +4687,8 @@ def get_trend(start_date: str, end_date: str, db: Session = Depends(get_db), sco
 
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
     results = db.query(
         models.Transaction.date,
@@ -4687,8 +4760,8 @@ def leakage_trend(start_date: str, end_date: str, db: Session = Depends(get_db),
 
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
     histories = scoped_stock_histories(db, scope, end)
     days = sorted({row.date for history in histories for row in history.actual_rows if start <= row.date <= end})
@@ -4700,8 +4773,8 @@ def leakage_trend(start_date: str, end_date: str, db: Session = Depends(get_db),
 def analytics_summary(start_date: str, end_date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
     totals = db.query(
         func.sum(
@@ -4764,8 +4837,8 @@ def analytics_summary(start_date: str, end_date: str, db: Session = Depends(get_
 def item_volume(start_date: str, end_date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
     rows = db.query(
         models.Transaction.item_type.label("item"),
@@ -4805,41 +4878,19 @@ def item_volume(start_date: str, end_date: str, db: Session = Depends(get_db), s
 def payment_modes(start_date: str, end_date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
-    mode = func.coalesce(models.Transaction.payment_mode, "NA").label("mode")
-    rows = db.query(
-        mode,
-        func.sum(
-            case(
-                (models.Transaction.category == "RECEIVED", models.Transaction.amount),
-                else_=0
-            )
-        ).label("received"),
-        func.sum(
-            case(
-                (models.Transaction.category == "PAID", models.Transaction.amount),
-                else_=0
-            )
-        ).label("paid")
-    ).filter(
-        models.Transaction.date.between(start, end),
-        models.Transaction.type == "PAYMENT",
-        outlet_scope_filter(models.Transaction, scope)
-    ).group_by(
-        mode
-    ).all()
-
-    return [
-        {
-            "mode": row.mode,
-            "received": float(row.received or 0),
-            "paid": float(row.paid or 0),
-            "total": float((row.received or 0) + (row.paid or 0))
-        }
-        for row in sorted(rows, key=lambda value: (value.received or 0) + (value.paid or 0), reverse=True)
-    ]
+    totals = {}
+    for event in financial_events(db, scope, start, end):
+        direction = {"PAYMENT RECEIVED": "received", "PAYMENT PAID": "paid"}.get(event["type"])
+        if direction:
+            mode = event.get("payment_mode") or "NA"
+            row = totals.setdefault(mode, {"mode": mode, "received": Decimal(0), "paid": Decimal(0)})
+            row[direction] += event["amount"]
+    for row in totals.values():
+        row["total"] = row["received"] + row["paid"]
+    return sorted(totals.values(), key=lambda row: row["total"], reverse=True)
 
 
 @app.get("/retail-bills/next-number")
@@ -5007,7 +5058,7 @@ def create_dressed_stock_entries(payload: dict = Body(...), input_date: str = No
         return {"error": "Select working date"}
 
     rows = payload.get("rows") or []
-    if not rows:
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one dressed stock row"}
 
     inserted = 0
@@ -5049,6 +5100,7 @@ def create_dressed_stock_entries(payload: dict = Body(...), input_date: str = No
         return {"error": "Correct the dressed cutting rows before saving", "details": errors}
 
     try:
+        recompute_dressed_stock_remaining(db, target_date, current_outlet.id)
         db.commit()
     except Exception as e:
         db.rollback()
@@ -5074,6 +5126,18 @@ def get_payment_receipt(receipt_id: UUID, db: Session = Depends(get_db), current
     return serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))
 
 
+def document_request_id(payload, db):
+    # Serialize resubmissions before reserving another daily document number.
+    if not payload.get("request_id"):
+        return uuid4()
+    try:
+        key = UUID(str(payload["request_id"]))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid request ID")
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key.int >> 65})
+    return key
+
+
 @app.post("/payment-receipts")
 def create_payment_receipt(payload: dict = Body(...), db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
     target_date = parse_input_date(payload.get("date"))
@@ -5092,6 +5156,13 @@ def create_payment_receipt(payload: dict = Body(...), db: Session = Depends(get_
     if not direction:
         return {"error": "Direction must be RECEIVED or PAID"}
 
+    request_id = document_request_id(payload, db)
+    if payload.get("request_id") and db.get(models.PaymentReceipt, request_id):
+        saved = get_payment_receipt(request_id, db, current_outlet)
+        if "error" in saved:
+            return {"error": "Document request belongs to another outlet"}
+        return {"status": "success", "receipt": saved}
+
     receipt_number = reserve_shared_document_number(target_date, db, current_outlet.id)
 
     party_phone = str(payload.get("party_phone") or "").strip()
@@ -5103,7 +5174,7 @@ def create_payment_receipt(payload: dict = Body(...), db: Session = Depends(get_
     party_id = get_or_create_party(db, party_name, "BOTH", {}, phone=party_phone, address=party_address)
 
     receipt = models.PaymentReceipt(
-        id=uuid4(),
+        id=request_id,
         receipt_number=receipt_number,
         date=target_date,
         outlet_id=current_outlet.id,
@@ -5273,8 +5344,15 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
         return {"error": "Invalid bill date"}
 
     raw_items = payload.get("items") or []
-    if not raw_items:
-        return {"error": "Add at least one retail item"}
+    if not isinstance(raw_items, list) or not raw_items or not all(isinstance(row, dict) for row in raw_items):
+        return {"error": "Add at least one valid retail item"}
+
+    request_id = document_request_id(payload, db)
+    if payload.get("request_id") and db.get(models.RetailBill, request_id):
+        saved = get_retail_bill(request_id, db, current_outlet)
+        if "error" in saved:
+            return {"error": "Document request belongs to another outlet"}
+        return {"status": "success", "bill": saved}
 
     bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
 
@@ -5311,13 +5389,17 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
         unit = str(raw_item.get("unit") or "KGS").strip().upper()
         weight = parse_decimal(raw_item.get("weight"))
 
+        if quantity != quantity.to_integral_value():
+            return {"error": f"NAG must be a whole number on row {index}"}
         if line_type != "DRESSED" and quantity <= 0:
             return {"error": f"Quantity must be greater than 0 on row {index}"}
 
-        if line_type != "DRESSED" and unit == "KGS" and weight <= 0:
+        if line_type != "DRESSED" and unit == "KGS" and weight == 0:
             weight = quantity
 
         amount = parse_decimal(raw_item.get("amount"))
+        if min(weight, rate, amount) < 0:
+            return {"error": f"Weight, rate and amount cannot be negative on row {index}"}
         if line_type == "DRESSED":
             unit = "KGS"
             if quantity < 0:
@@ -5334,6 +5416,8 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
             amount_base = weight if weight > 0 else quantity
             amount = amount_base * rate
 
+        if amount <= 0:
+            return {"error": f"Amount must be positive on row {index}"}
         normalized_items.append({
             "line_order": index,
             "item_name": item_name,
@@ -5361,8 +5445,11 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
     if paid_amount < 0:
         return {"error": "Paid amount cannot be negative"}
 
-    if paid_amount > total_amount:
+    # Browser totals can include sub-cent floating point noise.
+    if abs(paid_amount - total_amount) < Decimal("0.000001") and paid_amount > 0:
         paid_amount = total_amount
+    if paid_amount > total_amount:
+        return {"error": "Paid amount exceeds bill total"}
 
     outstanding_amount = total_amount - paid_amount
     if outstanding_amount > 0 and not customer_name:
@@ -5374,7 +5461,7 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
     transaction_party_id = party_id if party_id else None
 
     bill = models.RetailBill(
-        id=uuid4(),
+        id=request_id,
         bill_number=bill_number,
         date=target_date,
         outlet_id=current_outlet.id,
@@ -5491,8 +5578,8 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
         return {"error": "Invalid bill date"}
 
     raw_items = payload.get("items") or []
-    if not raw_items:
-        return {"error": "Add at least one retail item"}
+    if not isinstance(raw_items, list) or not raw_items or not all(isinstance(row, dict) for row in raw_items):
+        return {"error": "Add at least one valid retail item"}
 
     bill_number = str(payload.get("bill_number") or "").strip()
     if not bill_number:
@@ -5545,13 +5632,17 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
         unit = str(raw_item.get("unit") or "KGS").strip().upper()
         weight = parse_decimal(raw_item.get("weight"))
 
+        if quantity != quantity.to_integral_value():
+            return {"error": f"NAG must be a whole number on row {index}"}
         if line_type != "DRESSED" and quantity <= 0:
             return {"error": f"Quantity must be greater than 0 on row {index}"}
 
-        if line_type != "DRESSED" and unit == "KGS" and weight <= 0:
+        if line_type != "DRESSED" and unit == "KGS" and weight == 0:
             weight = quantity
 
         amount = parse_decimal(raw_item.get("amount"))
+        if min(weight, rate, amount) < 0:
+            return {"error": f"Weight, rate and amount cannot be negative on row {index}"}
         if line_type == "DRESSED":
             unit = "KGS"
             if quantity < 0:
@@ -5568,6 +5659,8 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
             amount_base = weight if weight > 0 else quantity
             amount = amount_base * rate
 
+        if amount <= 0:
+            return {"error": f"Amount must be positive on row {index}"}
         normalized_items.append({
             "line_order": index,
             "item_name": item_name,
@@ -5595,8 +5688,11 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     if paid_amount < 0:
         return {"error": "Paid amount cannot be negative"}
 
-    if paid_amount > total_amount:
+    # Browser totals can include sub-cent floating point noise.
+    if abs(paid_amount - total_amount) < Decimal("0.000001") and paid_amount > 0:
         paid_amount = total_amount
+    if paid_amount > total_amount:
+        return {"error": "Paid amount exceeds bill total"}
 
     outstanding_amount = total_amount - paid_amount
     if outstanding_amount > 0 and not customer_name:
@@ -6466,8 +6562,8 @@ def tracked_items(db: Session = Depends(get_db), scope=Depends(get_outlet_scope)
 def profit_by_item(start_date: str, end_date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
     start = parse_input_date(start_date)
     end = parse_input_date(end_date)
-    if not start or not end:
-        return {"error": "Invalid date format"}
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
 
     histories = scoped_stock_histories(db, scope, end)
     grouped = {item: [] for item in SOURCE_ITEMS}

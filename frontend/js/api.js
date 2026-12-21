@@ -26,16 +26,22 @@ function clearAuthState() {
   }
 }
 
+let cacheGeneration = 0;
+function cacheKeyFor(method, url) {
+  return JSON.stringify([getAuthToken(), getSelectedOutletId(), method, url]);
+}
+
 function clearApiCache() {
+  cacheGeneration++;
   responseCache.clear();
 }
 
 function clearCachedResponse(url, method = "GET") {
-  responseCache.delete(`${method}:${url}`);
+  responseCache.delete(cacheKeyFor(method, url));
 }
 
 function clearCachedResponsesByPrefix(prefix, method = "GET") {
-  const keyPrefix = `${method}:${prefix}`;
+  const keyPrefix = cacheKeyFor(method, prefix).slice(0, -2);
   Array.from(responseCache.keys()).forEach(key => {
     if (key.startsWith(keyPrefix)) {
       responseCache.delete(key);
@@ -46,7 +52,8 @@ function clearCachedResponsesByPrefix(prefix, method = "GET") {
 async function apiCall(url, method = "GET", body = null, headers = {}, apiOptions = {}) {
     const shouldShowLoader = apiOptions.loader === true || method !== "GET";
     const useCache = apiOptions.cache === true && method === "GET";
-    const cacheKey = `${method}:${url}`;
+    const cacheKey = cacheKeyFor(method, url);
+    const generation = cacheGeneration;
 
     if (useCache) {
       const cached = responseCache.get(cacheKey);
@@ -88,10 +95,14 @@ async function apiCall(url, method = "GET", body = null, headers = {}, apiOption
         } catch (e) {
           // ignore parse issues and fall back to generic auth error
         }
-        clearAuthState();
+        if (authToken === getAuthToken()) clearAuthState();
         throw new Error(errorMessage || "AUTH_REQUIRED");
       }
 
+      if (res.status === 422) {
+        const detail = (await res.json()).detail;
+        return { error: typeof detail === "string" ? detail : "Check the required fields and try again" };
+      }
       if (!res.ok) {
         throw new Error(`API error: ${res.status}`);
       }
@@ -102,7 +113,8 @@ async function apiCall(url, method = "GET", body = null, headers = {}, apiOption
         console.warn("API returned an error:", data.error);
       }
 
-      if (useCache) {
+      if (method !== "GET" && !data?.error) clearApiCache();
+      if (useCache && !data?.error && generation === cacheGeneration) {
         responseCache.set(cacheKey, { data, time: Date.now() });
       }
 
@@ -122,6 +134,7 @@ async function optionalApiCall(url, fallback, method = "GET", body = null, optio
 }
 
 async function fetchWithRetry(url, options, attempts = 2) {
+  if (!["GET", "HEAD"].includes(options.method || "GET")) return fetch(url, options);
   let lastError;
 
   for (let attempt = 0; attempt <= attempts; attempt += 1) {
@@ -178,7 +191,7 @@ async function withLoading(message, callback) {
 }
 
 function getCachedResponse(url, method = "GET") {
-  const cached = responseCache.get(`${method}:${url}`);
+  const cached = responseCache.get(cacheKeyFor(method, url));
   if (!cached || Date.now() - cached.time >= CACHE_TTL) return null;
   return cached.data;
 }

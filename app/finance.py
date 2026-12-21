@@ -188,7 +188,7 @@ def summarize_transactions(transactions, retail_bills=None):
         bill_id = retail_bill_id_from_source_ref(source_ref)
         if str(source_ref).startswith("retail-bill:") and bill_id:
             continue
-        if str(source_ref).startswith("retail-payment:") and bill_id in bills:
+        if str(source_ref).startswith("retail-payment:") and bill_id in bills and bill_id in groups:
             continue
         events.append((order, 0, transaction_event(transaction)))
 

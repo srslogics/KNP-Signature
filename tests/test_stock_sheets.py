@@ -182,6 +182,8 @@ def test_retail_cash_credit_and_partial_match_ledger_in_reports(db, endpoints, p
     summary = report(endpoints, db, o, "summary")["rows"][0]
     assert summary["Sales"] == 500
     assert summary["Payment Received"] == paid
+    modes = endpoints["payment_modes"](str(DAY), str(DAY), db, scope(o))
+    assert sum(row["received"] for row in modes) == paid
     assert endpoints["get_dashboard"](str(DAY), db, scope(o))["payments_received"] == paid
 
 
@@ -339,3 +341,37 @@ def test_inventory_exports_preserve_missing_counts_and_kg_precision(db, endpoint
     assert pdf.body.startswith(b"%PDF-")
     assert b"98.763" in pdf.body
     assert endpoints["pdf_format_value"]("Mortality Kg", 1.237) == "1.237"
+
+
+@pytest.mark.parametrize("kind", ["vendor", "dealer", "payment", "opening_balance", "opening_stock"])
+def test_import_is_scoped_and_preserves_iso_dates(db, endpoints, kind):
+    from types import SimpleNamespace
+    csv = endpoints["TEMPLATES"][kind.replace("_", "-")].replace("2026-04-21", "2026-04-01")
+    csv = csv.replace("Broiler", "BB")
+    for shop in (outlet(db), outlet(db)):
+        def upload(preview):
+            args = {"input_date": "2026-04-01"} if not kind.startswith("opening") else {}
+            return endpoints["upload_" + kind](
+                file=SimpleNamespace(filename="test.csv", file=BytesIO(csv.encode())),
+                preview=preview, db=db, current_outlet=shop, **args)
+        model = models.ItemOpeningStock if kind == "opening_stock" else models.Transaction
+        assert upload(True)["rows_inserted"] == 1
+        assert db.query(model).filter_by(outlet_id=shop.id).count() == 0
+        assert upload(False)["rows_inserted"] == 1
+        assert db.query(model).filter_by(outlet_id=shop.id).one().date == date(2026, 4, 1)
+        assert upload(False)["error"] == "File already uploaded"
+
+
+def test_dressed_stock_is_consumed_by_source_even_with_autoflush_disabled(db, endpoints):
+    shop = outlet(db)
+    db.autoflush = False
+    bill = models.RetailBill(outlet_id=shop.id, date=DAY, bill_number="9")
+    db.add(bill)
+    db.flush()
+    db.add(models.RetailBillItem(bill_id=bill.id, item_name="Cut", source_item_type="CB",
+                                 weight=3, line_type="DRESSED"))
+    rows = [{"item_name": item, "live_quantity": 5, "live_weight": 10, "dressed_weight": 8}
+            for item in ("BB", "CB")]
+    result = endpoints["create_dressed_stock_entries"]({"rows": rows}, str(DAY), db, shop)
+    assert result["rows_inserted"] == 2
+    assert {x.item_name: x.remaining_dressed_weight for x in db.query(models.DressedStockEntry)} == {"BB": 8, "CB": 5}

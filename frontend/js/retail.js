@@ -1344,7 +1344,7 @@ function buildRetailBillFromForm(mode = retailBillingMode) {
   const customerName = retailField(mode, "customerName")?.value.trim() || "";
   const iceAmount = Number(retailField(mode, "iceAmount")?.value || 0);
   const rawPaidAmount = retailField(mode, "paidAmount")?.value;
-  const totalAmount = itemsSubtotalAmount + iceAmount;
+  const totalAmount = Number((itemsSubtotalAmount + iceAmount).toFixed(2));
   let paidAmount = Math.min(
     rawPaidAmount === "" && paymentMode !== "Credit" ? totalAmount : Number(rawPaidAmount || 0),
     totalAmount
@@ -1556,7 +1556,28 @@ function renderPaymentReceiptPreview(receipt, isDraft = false) {
   preview.innerHTML = getPaymentReceiptMarkup(receipt);
 }
 
+let savingBill = false;
+let savingReceipt = false;
+let receiptRequest = null;
+let billRequest = null;
+
+function draftRequest(previous, draft) {
+  const { time, old_balance, bill_number, receipt_number, ...fields } = draft;
+  const signature = JSON.stringify([getSelectedOutletId(), fields]);
+  return previous?.signature === signature ? previous : { signature, id: crypto.randomUUID() };
+}
+
 async function saveRetailBill(options = {}) {
+  if (savingBill) return null;
+  savingBill = true;
+  try {
+    return await submitRetailBill(options);
+  } finally {
+    savingBill = false;
+  }
+}
+
+async function submitRetailBill(options) {
   const { autoStartNext = false } = options;
   const draft = buildRetailBillFromForm(retailBillingMode);
 
@@ -1575,8 +1596,19 @@ async function saveRetailBill(options = {}) {
     return;
   }
 
+  if (currentRetailBill?.local_only) {
+    showToast("Sync this offline bill before editing it");
+    return null;
+  }
+  const isEditing = Boolean(currentRetailBill?.id);
+  const outlet = getSelectedOutletId();
+  let submitted = false;
   try {
-    const isEditing = Boolean(currentRetailBill?.id && !String(currentRetailBill.id).startsWith("local-"));
+    if (!isEditing) {
+      billRequest = draftRequest(billRequest, draft);
+      draft.request_id = billRequest.id;
+      draft.outlet_id = outlet;
+    }
     if (isEditing && typeof isOwner === "function" && !isOwner()) {
       showToast("Only owner can edit previous bills");
       return null;
@@ -1584,6 +1616,7 @@ async function saveRetailBill(options = {}) {
     const url = isEditing ? `/retail-bills/${currentRetailBill.id}` : "/retail-bills";
     const method = isEditing ? "PUT" : "POST";
     const data = await apiCall(url, method, JSON.stringify({
+      request_id: draft.request_id,
       date: draft.date,
       bill_number: draft.bill_number,
       cashier_name: draft.cashier_name,
@@ -1602,6 +1635,8 @@ async function saveRetailBill(options = {}) {
       return null;
     }
 
+    submitted = true;
+    billRequest = null;
     currentRetailBill = data.bill;
     retailDraftDirty = false;
     retailBillCompleted = true;
@@ -1624,8 +1659,9 @@ async function saveRetailBill(options = {}) {
     return currentRetailBill;
   } catch (e) {
     console.error(e);
-    if (shouldQueueRetailOffline(e)) {
+    if (!submitted && !isEditing && draft.request_id && outlet && shouldQueueRetailOffline(e)) {
       const offlineBill = queueRetailBillForSync(draft);
+      billRequest = null;
       currentRetailBill = offlineBill;
       retailDraftDirty = false;
       retailBillCompleted = true;
@@ -1642,7 +1678,7 @@ async function saveRetailBill(options = {}) {
       return offlineBill;
     }
 
-    showToast("Retail bill save failed");
+    showToast(submitted ? "Bill saved. Refresh to reload the view." : "Retail bill save failed");
     return null;
   }
 }
@@ -1669,6 +1705,16 @@ function populatePaymentReceiptForm(receipt) {
 }
 
 async function savePaymentReceipt(options = {}) {
+  if (savingReceipt) return null;
+  savingReceipt = true;
+  try {
+    return await submitPaymentReceipt(options);
+  } finally {
+    savingReceipt = false;
+  }
+}
+
+async function submitPaymentReceipt(options) {
   const { autoStartNext = false } = options;
   const draft = buildPaymentReceiptFromForm();
 
@@ -1691,6 +1737,10 @@ async function savePaymentReceipt(options = {}) {
       showToast("Only owner can edit previous receipts");
       return null;
     }
+    if (!isEditing) {
+      receiptRequest = draftRequest(receiptRequest, draft);
+      draft.request_id = receiptRequest.id;
+    }
     const url = isEditing ? `/payment-receipts/${currentPaymentReceipt.id}` : "/payment-receipts";
     const method = isEditing ? "PUT" : "POST";
     const data = await apiCall(url, method, JSON.stringify(draft), { "Content-Type": "application/json" });
@@ -1699,6 +1749,7 @@ async function savePaymentReceipt(options = {}) {
       return null;
     }
 
+    receiptRequest = null;
     currentPaymentReceipt = data.receipt;
     paymentReceiptDraftDirty = false;
     paymentReceiptCompleted = true;
@@ -2072,6 +2123,7 @@ function startNextRetailBill() {
   const regularDate = retailField("regular", "date");
   const nextDate = regularDate?.value || formatDateInput(new Date());
 
+  billRequest = null;
   currentRetailBill = null;
   retailDraftDirty = false;
   retailBillCompleted = true;
@@ -2334,6 +2386,7 @@ function resetPaymentReceiptForm() {
   document.getElementById("paymentReceiptDate").value = formatDateInput(new Date());
   setRetailPartyBalance("payment", 0);
   if (paymentOldBalance) paymentOldBalance.value = "";
+  receiptRequest = null;
   currentPaymentReceipt = null;
   paymentReceiptDraftDirty = false;
   paymentReceiptCompleted = false;
@@ -2381,6 +2434,7 @@ function resetRetailForm() {
   } else {
     addRegularRetailRow();
   }
+  billRequest = null;
   currentRetailBill = null;
   retailDraftDirty = false;
   retailBillCompleted = false;
@@ -2984,7 +3038,7 @@ function syncRetailLineUi(row) {
   }
 }
 
-function getPendingRetailBills() {
+function allPendingRetailBills() {
   try {
     return JSON.parse(localStorage.getItem(RETAIL_PENDING_STORAGE_KEY) || "[]");
   } catch (e) {
@@ -2993,13 +3047,18 @@ function getPendingRetailBills() {
   }
 }
 
+function getPendingRetailBills() {
+  const outlet = getSelectedOutletId();
+  return allPendingRetailBills().filter(bill => outlet && bill.outlet_id === outlet);
+}
+
 function setPendingRetailBills(bills) {
   localStorage.setItem(RETAIL_PENDING_STORAGE_KEY, JSON.stringify(bills));
 }
 
 function queueRetailBillForSync(draft) {
-  const pendingBills = getPendingRetailBills();
-  const localId = `local-${Date.now()}`;
+  const pendingBills = allPendingRetailBills();
+  const localId = `local-${draft.request_id}`;
   const offlineBill = {
     ...draft,
     id: localId,
@@ -3189,7 +3248,8 @@ function renderRetailOfflineBanner() {
   if (!banner) return;
 
   const pendingCount = getPendingRetailBills().length;
-  if (navigator.onLine && pendingCount === 0) {
+  const unassigned = allPendingRetailBills().filter(bill => !bill.outlet_id).length;
+  if (navigator.onLine && pendingCount === 0 && !unassigned) {
     banner.style.display = "none";
     banner.innerHTML = "";
     return;
@@ -3203,13 +3263,42 @@ function renderRetailOfflineBanner() {
   banner.style.display = "block";
   banner.innerHTML = `
     <strong>${statusText}</strong>
+    ${unassigned ? `<button type="button" onclick="reviewUnassignedBills()">Review ${unassigned} older offline bill(s)</button>` : ""}
     <div class="offline-banner-actions">
       <button type="button" onclick="syncPendingRetailBills()">${navigator.onLine ? "Sync Now" : "Retry When Online"}</button>
     </div>
   `;
 }
 
+function reviewUnassignedBills() {
+  const outlet = getSelectedOutletId();
+  if (!outlet || outlet === "ALL") return showToast("Select one outlet first");
+  const bills = allPendingRetailBills();
+  for (const bill of bills) {
+    if (bill.outlet_id) continue;
+    const details = [bill.date, bill.bill_number, bill.customer_name, bill.total_amount].join(" / ");
+    if (window.confirm(`Assign ${details} to ${getSelectedOutletLabel()}? Check bill history first to avoid a duplicate.`)) {
+      bill.outlet_id = outlet;
+      bill.request_id = crypto.randomUUID();
+    }
+  }
+  setPendingRetailBills(bills);
+  renderRetailOfflineBanner();
+  renderRetailBillHistory();
+}
+
+let syncingBills = false;
 async function syncPendingRetailBills(silent = false) {
+  if (syncingBills) return;
+  syncingBills = true;
+  try {
+    await syncOutletBills(silent);
+  } finally {
+    syncingBills = false;
+  }
+}
+
+async function syncOutletBills(silent) {
   if (!navigator.onLine) {
     renderRetailOfflineBanner();
     return;
@@ -3225,8 +3314,10 @@ async function syncPendingRetailBills(silent = false) {
   let syncedCount = 0;
 
   for (const bill of pendingBills) {
+    if (bill.outlet_id !== getSelectedOutletId()) { remaining.push(bill); continue; }
     try {
       const response = await apiCall("/retail-bills", "POST", JSON.stringify({
+        request_id: bill.request_id,
         date: bill.date,
         bill_number: bill.bill_number,
         cashier_name: bill.cashier_name,
@@ -3265,7 +3356,11 @@ async function syncPendingRetailBills(silent = false) {
     }
   }
 
-  setPendingRetailBills(remaining);
+  const attempted = new Set(pendingBills.map(bill => bill.id));
+  const latest = allPendingRetailBills();
+  const failed = new Map(remaining.map(bill => [bill.id, bill]));
+  setPendingRetailBills(latest.filter(bill => !attempted.has(bill.id) || failed.has(bill.id))
+    .map(bill => failed.get(bill.id) || bill));
   renderRetailOfflineBanner();
   await loadRetailBills(true);
   await refreshRetailBillNumber();

@@ -110,10 +110,23 @@ async function handleUpload(inputId, endpoint, label, preview = false) {
     handleUpload("openingStockFile", "/upload/opening-stock", "Opening stock file", true);
   }
 
-  function downloadTemplate(type) {
-    showLoading("Preparing template...");
-    setTimeout(() => hideLoading(), 900);
-    window.location.href = `${BASE_URL}/templates/${type}`;
+  async function downloadTemplate(type) {
+    try {
+      const response = await fetchWithRetry(`${BASE_URL}/templates/${encodeURIComponent(type)}`, {
+        headers: { "X-Auth-Token": getAuthToken() }
+      });
+      if (response.status === 401) return clearAuthState();
+      if (!response.ok || !response.headers.get("content-type")?.includes("text/csv")) {
+        throw new Error("Template unavailable");
+      }
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = `${type}_template.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch {
+      showToast("Template download failed");
+    }
   }
 
   async function processDay() {

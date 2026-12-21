@@ -1,3 +1,4 @@
+let ledgerRequest = 0;
 let partySuggestTimer = null;
 
 function dedupeLedgerPartyResults(parties) {
@@ -22,6 +23,7 @@ function dedupeLedgerPartyResults(parties) {
 }
 
 async function searchLedger() {
+    const request = ++ledgerRequest;
     const name = document.getElementById("party").value;
     const startDate = document.getElementById("ledgerStartDate")?.value;
     const endDate = document.getElementById("ledgerEndDate")?.value;
@@ -57,6 +59,7 @@ async function searchLedger() {
 
       const data = await apiCall(`/party/ledger?${params.toString()}`);
 
+      if (request !== ledgerRequest) return;
       if (data.error) {
         body.innerHTML = `<tr><td colspan="6" class="empty"></td></tr>`;
         body.querySelector("td").innerText = data.error;
@@ -129,6 +132,7 @@ async function searchLedger() {
       });
 
     } catch (e) {
+      if (request !== ledgerRequest) return;
       console.error(e);
       body.innerHTML = `<tr><td colspan="6" class="empty">Error loading data</td></tr>`;
       showToast("Ledger fetch failed");
@@ -154,6 +158,7 @@ async function searchLedger() {
     partySuggestTimer = setTimeout(async () => {
       try {
         const data = await apiCall(`/party/search?name=${encodeURIComponent(name)}`);
+        if (input.value.trim() !== name) return;
         suggestions.innerHTML = "";
 
         const results = dedupeLedgerPartyResults(data.results || []);

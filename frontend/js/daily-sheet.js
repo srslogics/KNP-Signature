@@ -1,6 +1,8 @@
+let dailySheetRequest = 0;
 let lastDailySheetExport = null;
 
 async function loadDailySheet() {
+  const request = ++dailySheetRequest;
   const date = document.getElementById("dailySheetDate")?.value;
   const sheetType = document.getElementById("dailySheetType")?.value || "stock";
   const title = document.getElementById("dailySheetTitle");
@@ -18,9 +20,10 @@ async function loadDailySheet() {
   try {
     const data = await apiCall(`/daily-sheet?date=${encodeURIComponent(date)}&sheet_type=${encodeURIComponent(sheetType)}`);
 
+    if (request !== dailySheetRequest) return;
     if (data.error) {
       meta.className = "notice error";
-      meta.innerHTML = `<strong>${data.error}</strong>`;
+      meta.textContent = data.error;
       return;
     }
 
@@ -40,7 +43,7 @@ async function loadDailySheet() {
       if (data.stock_warning) {
         const warning = document.createElement("div");
         warning.className = "notice error";
-        warning.innerHTML = `<strong>${data.stock_warning}</strong>`;
+        warning.textContent = data.stock_warning;
         content.appendChild(warning);
       }
 
@@ -94,6 +97,7 @@ async function loadDailySheet() {
     meta.innerHTML = "<strong>Old balance is the balance up to the previous day. Business and payments are for the selected day.</strong>";
     content.appendChild(createBalanceSheetSection(data.title || formatSheetType(sheetType), data.rows || [], data.totals));
   } catch (e) {
+    if (request !== dailySheetRequest) return;
     console.error(e);
     meta.className = "notice error";
     meta.innerHTML = "<strong>Daily sheet failed to load.</strong>";

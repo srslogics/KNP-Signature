@@ -125,7 +125,7 @@ class Transaction(Base):
     created_at = Column(TIMESTAMP, server_default=func.now())
 
     __table_args__ = (
-        UniqueConstraint("date", "party_id", "weight", "rate", "type", "category", "item_type", "bill_number", "source_ref", name="unique_txn"),
+        UniqueConstraint("date", "outlet_id", "party_id", "weight", "rate", "type", "category", "item_type", "bill_number", "source_ref", name="unique_txn"),
     )
 
 
