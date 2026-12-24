@@ -140,3 +140,34 @@ test("offline sync keeps other outlets and newly queued bills", async () => {
   await app.syncPendingRetailBills(true);
   assert.deepEqual(queue.map(b=>b.id),["local-2","local-3"]);
 });
+
+test('part payment validates the entered amount before save or offline sync', async () => {
+  const fields = {date:'2026-12-25', settlementType:'partial', paymentMode:'Cash', customerName:'Buyer'};
+  const messages = [];
+  const requests = [];
+  const app = context({
+    showToast: msg => messages.push(msg),
+    getSelectedOutletId: () => 'outlet',
+    apiCall: async (url, method, body) => {
+      requests.push(JSON.parse(body));
+      return {error:'Stop after inspecting request'};
+    }
+  });
+  vm.runInContext(source('retail'), app);
+  app.retailField = (_, key) => ({value:fields[key] || ''});
+  app.collectRetailItemsFromForm = () => [{amount:820}];
+  app.getRetailPartyBalance = () => 0;
+  app.draftRequest = () => ({id:'test'});
+  for (const amount of ['', '0', '-1', '820', '900']) {
+    fields.paidAmount = amount;
+    await app.saveRetailBill();
+    assert.equal(requests.length, 0);
+    assert.match(messages.pop(), /payment|exceeds/i);
+  }
+  fields.paidAmount = '300';
+  assert.equal(app.buildRetailBillFromForm().outstanding_amount, 520);
+  await app.saveRetailBill();
+  assert.equal(requests[0].settlement_type, 'partial');
+  assert.equal(requests[0].paid_amount, 300);
+  assert.equal(requests[0].payment_mode, 'Cash');
+});

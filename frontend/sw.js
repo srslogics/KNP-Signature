@@ -1,5 +1,5 @@
-const SHELL_CACHE = "knp-shell-v20261221-1";
-const STATIC_CACHE = "knp-static-v20261221-1";
+const SHELL_CACHE = "knp-shell-v20261225-1";
+const STATIC_CACHE = "knp-static-v20261225-1";
 
 const APP_SHELL = [
   "./",
@@ -11,7 +11,7 @@ const APP_SHELL = [
   "./js/dashboard.js?v=20260904-1",
   "./js/ledger.js?v=20261221-1",
   "./js/analytics.js?v=20260903-1",
-  "./js/retail.js?v=20261221-1",
+  "./js/retail.js?v=20261225-1",
   "./js/daily-sheet.js?v=20261221-1",
   "./js/reports.js?v=20260903-1",
   "./assets/srs-logics-logo-small.png?v=20260515-1",

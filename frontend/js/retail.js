@@ -1345,16 +1345,8 @@ function buildRetailBillFromForm(mode = retailBillingMode) {
   const iceAmount = Number(retailField(mode, "iceAmount")?.value || 0);
   const rawPaidAmount = retailField(mode, "paidAmount")?.value;
   const totalAmount = Number((itemsSubtotalAmount + iceAmount).toFixed(2));
-  let paidAmount = Math.min(
-    rawPaidAmount === "" && paymentMode !== "Credit" ? totalAmount : Number(rawPaidAmount || 0),
-    totalAmount
-  );
-
-  if (settlementType === "paid") {
-    paidAmount = totalAmount;
-  } else if (settlementType === "credit") {
-    paidAmount = 0;
-  }
+  const paidAmount = settlementType === "paid" ? totalAmount
+    : settlementType === "credit" ? 0 : Number(rawPaidAmount || 0);
 
   const outstandingAmount = Math.max(totalAmount - paidAmount, 0);
   const priorPartyBalance = customerName ? getRetailPartyBalance(mode) : 0;
@@ -1384,6 +1376,19 @@ function buildRetailBillFromForm(mode = retailBillingMode) {
     notes: retailField(mode, "notes")?.value.trim() || "",
     items
   };
+}
+
+function retailSettlementError(bill) {
+  const paid = bill.paid_amount;
+  if (bill.settlement_type === "partial") {
+    if (!Number.isFinite(paid) || paid <= 0) return "Enter a part payment greater than zero.";
+    if (paid > bill.total_amount) return "Paid amount exceeds bill total.";
+    if (paid === bill.total_amount) return "Select Full Payment to pay the entire bill.";
+  }
+  if (paid > 0 && bill.payment_mode === "Credit") {
+    return "Select Cash, Online or Bank for the amount received.";
+  }
+  return "";
 }
 
 function renderRetailPreviewFromForm() {
@@ -1541,6 +1546,11 @@ function renderRetailPreview(bill, isDraft = false) {
     return;
   }
 
+  const error = isDraft && retailSettlementError(bill);
+  if (error) {
+    preview.textContent = error;
+    return;
+  }
   preview.innerHTML = getRetailReceiptMarkup(bill);
 }
 
@@ -1591,6 +1601,12 @@ async function submitRetailBill(options) {
     return;
   }
 
+  const settlementError = retailSettlementError(draft);
+  if (settlementError) {
+    showToast(settlementError);
+    return null;
+  }
+
   if (draft.outstanding_amount > 0 && !draft.customer_name) {
     showToast("Enter customer name for credit retail bill");
     return;
@@ -1624,6 +1640,7 @@ async function submitRetailBill(options) {
       customer_phone: draft.customer_phone,
       customer_address: draft.customer_address,
       payment_mode: draft.payment_mode,
+      settlement_type: draft.settlement_type,
       paid_amount: draft.paid_amount,
       ice_amount: draft.ice_amount,
       notes: draft.notes,
@@ -2143,7 +2160,7 @@ async function printCurrentRetailBill() {
   }
 
   if (!bill || !(bill.items || []).length) {
-    showToast("No bill ready to print");
+    if (bill) showToast("No bill ready to print");
     return;
   }
 
@@ -2271,7 +2288,7 @@ async function sendCurrentRetailBill() {
 
   if (!bill || !(bill.items || []).length) {
     if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
-    showToast("No bill ready to send");
+    if (bill) showToast("No bill ready to send");
     return;
   }
 
@@ -3325,6 +3342,7 @@ async function syncOutletBills(silent) {
         customer_phone: bill.customer_phone,
         customer_address: bill.customer_address,
         payment_mode: bill.payment_mode,
+        settlement_type: bill.settlement_type,
         paid_amount: bill.paid_amount,
         ice_amount: bill.ice_amount,
         notes: bill.notes,

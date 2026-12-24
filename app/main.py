@@ -5337,6 +5337,37 @@ def get_retail_bill(bill_id: UUID, db: Session = Depends(get_db), current_outlet
     return data
 
 
+def retail_settlement(payload, total_amount, customer_name):
+    mode = str(payload.get("payment_mode") or "Cash").strip() or "Cash"
+    kind = str(payload.get("settlement_type") or "").strip().lower()
+    raw = payload.get("paid_amount")
+    missing = raw is None or not str(raw).strip()
+    if kind == "partial" and missing:
+        return {"error": "Enter the part payment amount"}
+    # Older clients omit the amount for fully paid bills.
+    if missing:
+        paid = Decimal("0") if kind == "credit" or mode.upper() == "CREDIT" else total_amount
+    else:
+        paid = parse_decimal(raw)
+    if paid < 0:
+        return {"error": "Paid amount cannot be negative"}
+    if paid > 0 and abs(paid - total_amount) < Decimal("0.000001"):
+        paid = total_amount
+    if paid > total_amount:
+        return {"error": "Paid amount exceeds bill total"}
+    if kind == "partial" and not 0 < paid < total_amount:
+        return {"error": "Part payment must be greater than zero and less than the bill total"}
+    if kind == "credit" and paid != 0:
+        return {"error": "Credit bills cannot have a payment. Select Part Payment or Full Payment"}
+    if kind == "paid" and paid != total_amount:
+        return {"error": "Full payment must equal the bill total"}
+    if paid < total_amount and not customer_name:
+        return {"error": "Customer name is required for credit retail bills"}
+    if paid > 0 and mode.upper() == "CREDIT":
+        return {"error": "Select Cash, Online or Bank for the amount received"}
+    return {"paid_amount": paid, "payment_mode": mode if paid else "Credit"}
+
+
 @app.post("/retail-bills")
 def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
     target_date = parse_input_date(payload.get("date"))
@@ -5360,11 +5391,8 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
     customer_phone = str(payload.get("customer_phone") or "").strip()
     customer_address = str(payload.get("customer_address") or "").strip()
     cashier_name = str(payload.get("cashier_name") or "admin").strip()
-    payment_mode = str(payload.get("payment_mode") or "Cash").strip()
     notes = str(payload.get("notes") or "").strip()
     ice_amount = parse_decimal(payload.get("ice_amount"))
-    raw_paid_amount = payload.get("paid_amount")
-    paid_amount = parse_decimal(raw_paid_amount)
 
     party_id = None
     if customer_name:
@@ -5439,24 +5467,12 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
 
     total_amount += ice_amount
 
-    if raw_paid_amount in [None, ""] and payment_mode.strip().upper() != "CREDIT":
-        paid_amount = total_amount
-
-    if paid_amount < 0:
-        return {"error": "Paid amount cannot be negative"}
-
-    # Browser totals can include sub-cent floating point noise.
-    if abs(paid_amount - total_amount) < Decimal("0.000001") and paid_amount > 0:
-        paid_amount = total_amount
-    if paid_amount > total_amount:
-        return {"error": "Paid amount exceeds bill total"}
-
+    settlement = retail_settlement(payload, total_amount, customer_name)
+    if "error" in settlement:
+        return settlement
+    payment_mode = settlement["payment_mode"]
+    paid_amount = settlement["paid_amount"]
     outstanding_amount = total_amount - paid_amount
-    if outstanding_amount > 0 and not customer_name:
-        return {"error": "Customer name is required for credit retail bills"}
-
-    if outstanding_amount > 0 and payment_mode.strip().upper() == "CASH":
-        payment_mode = "Credit"
 
     transaction_party_id = party_id if party_id else None
 
@@ -5603,11 +5619,8 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     customer_phone = str(payload.get("customer_phone") or "").strip()
     customer_address = str(payload.get("customer_address") or "").strip()
     cashier_name = str(payload.get("cashier_name") or "admin").strip()
-    payment_mode = str(payload.get("payment_mode") or "Cash").strip()
     notes = str(payload.get("notes") or "").strip()
     ice_amount = parse_decimal(payload.get("ice_amount"))
-    raw_paid_amount = payload.get("paid_amount")
-    paid_amount = parse_decimal(raw_paid_amount)
 
     party_id = None
     if customer_name:
@@ -5682,24 +5695,12 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
 
     total_amount += ice_amount
 
-    if raw_paid_amount in [None, ""] and payment_mode.strip().upper() != "CREDIT":
-        paid_amount = total_amount
-
-    if paid_amount < 0:
-        return {"error": "Paid amount cannot be negative"}
-
-    # Browser totals can include sub-cent floating point noise.
-    if abs(paid_amount - total_amount) < Decimal("0.000001") and paid_amount > 0:
-        paid_amount = total_amount
-    if paid_amount > total_amount:
-        return {"error": "Paid amount exceeds bill total"}
-
+    settlement = retail_settlement(payload, total_amount, customer_name)
+    if "error" in settlement:
+        return settlement
+    payment_mode = settlement["payment_mode"]
+    paid_amount = settlement["paid_amount"]
     outstanding_amount = total_amount - paid_amount
-    if outstanding_amount > 0 and not customer_name:
-        return {"error": "Customer name is required for credit retail bills"}
-
-    if outstanding_amount > 0 and payment_mode.strip().upper() == "CASH":
-        payment_mode = "Credit"
 
     transaction_party_id = party_id if party_id else None
 
