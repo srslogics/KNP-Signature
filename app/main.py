@@ -21,7 +21,7 @@ from app import models
 from app.ledger_cutover import PENDING_PARTY_IDS, is_cutover_opening, project_cutover_openings
 from app.stock import (
     SOURCE_ITEMS, SOURCE_ALIASES, StockHistory, normalize_source,
-    complete_sum, stock_value, refresh_stock_snapshots,
+    complete_sum, stock_value, refresh_stock_snapshots, count_revision,
 )
 from app.finance import (
     ACCOUNT_LEDGER,
@@ -1629,7 +1629,7 @@ def report_response(rows, columns, filename, file_format, title, meta_rows=None)
                     vertical="center"
                 )
                 if isinstance(raw_value, (int, float, Decimal)):
-                    if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
+                    if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
                         cell.number_format = '₹#,##0.00'
                     elif column in ["KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "Live Cut Kg", "Mortality Kg"]:
                         cell.number_format = '#,##0.000'
@@ -1710,7 +1710,7 @@ def pdf_format_value(column, value):
     if isinstance(value, Decimal):
         value = float(value)
     if isinstance(value, (int, float)):
-        if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
+        if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
             return f"Rs {value:,.2f}"
         if column in ["KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "Live Cut Kg", "Mortality Kg"]:
             return f"{value:,.3f}"
@@ -1733,6 +1733,7 @@ def pdf_fit_text(value, width, font_size):
 def pdf_column_widths(columns, usable_width):
     weights = {
         "Date": 1.2,
+        "Adjusted Profit": 1.5,
         "Type": 1.3,
         "Bill No": 0.9,
         "Category": 1.5,
@@ -1778,7 +1779,7 @@ def build_simple_pdf(title, columns, rows, meta_rows=None):
     meta_gap = 18
     font_size = 7 if landscape else 8
     col_widths = pdf_column_widths(columns, usable_width)
-    number_columns = {"Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "NAG", "Nag"}
+    number_columns = {"Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "NAG", "Nag"}
     number_columns.update({"Bill Amount", "Paid", "Outstanding", "Live Cut Kg", "Mortality Kg", "Opening NAG", "Actual NAG"})
 
     objects = {
@@ -1974,6 +1975,10 @@ def build_daily_sheet_export_report(sheet_payload, sheet_type, target_date):
         final[key] for key in ("total_purchases", "transport_mortality", "shop_mortality",
                               "sales", "live_cut", "closing_stock", "actual_stock", "short_by") if key in final
     ]})
+    rows.extend([
+        {"Section": "Profit", "Goods": "Gross Profit", "Total": (final.get("gross_profit") or {}).get("total")},
+        {"Section": "Profit", "Goods": "Adjusted Profit", "Total": final.get("adjusted_profit")},
+    ])
     for row in (sheet_payload.get("retail_credit_sheet") or {}).get("rows", []):
         rows.append({
             "Section": "Retail Credit", "Party": row.get("customer_name", ""),
@@ -3710,8 +3715,31 @@ def process_day(input_date: str, actual_stock: float, db: Session = Depends(get_
     return {"error": "Use Process Day hen-type counts; a combined count cannot identify live stock sources."}
 
 
+@app.get("/process-day/items")
+def read_process_day(input_date: str, db: Session = Depends(get_db),
+                     current_outlet: models.Outlet = Depends(get_current_outlet)):
+    day = parse_input_date(input_date)
+    if not day:
+        return {"error": "Invalid date format"}
+    history = StockHistory(db, current_outlet.id, day)
+    records = [r for r in history.actual_rows if r.date == day]
+    snapshot = history.snapshot(day)
+    return {
+        "date": str(day), "outlet_id": str(current_outlet.id),
+        "revision": count_revision(current_outlet.id, day, records),
+        "processed": bool(records), "warning": snapshot["warning"],
+        "items": [{
+            "item": row["item"],
+            "actual_nag": optional_float(row["actual_closing_quantity"]),
+            "actual_stock": optional_float(row["actual_closing_weight"]),
+        } for row in snapshot["rows"]],
+    }
+
+
 @app.post("/process-day/items")
-def process_day_items(input_date: str, actual_stock: list[dict], db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
+def process_day_items(input_date: str, actual_stock: list[dict], db: Session = Depends(get_db),
+                      current_outlet: models.Outlet = Depends(get_current_outlet),
+                      revision: str = "", confirm_replace: bool = False, confirm_zero: bool = False):
     target_date = parse_input_date(input_date)
     if not target_date:
         return {"error": "Invalid date format"}
@@ -3726,15 +3754,19 @@ def process_day_items(input_date: str, actual_stock: list[dict], db: Session = D
         if item in actuals:
             return {"error": f"Duplicate live count for {item}"}
         try:
-            weight = Decimal(str(row.get("actual_weight", 0) or 0))
-            quantity = Decimal(str(row.get("actual_quantity", 0) or 0))
+            weight = Decimal(str(row.get("actual_weight")))
+            quantity = Decimal(str(row.get("actual_quantity")))
             if not weight.is_finite() or not quantity.is_finite() or weight < 0 or quantity < 0 or quantity != quantity.to_integral_value():
                 raise ValueError()
         except Exception:
             return {"error": f"Enter non-negative kg and whole NAG for {item}"}
+        if (weight == 0) != (quantity == 0):
+            return {"error": f"Enter both NAG and kg for {item}, or zero for both"}
         actuals[item] = (weight, quantity)
-    for item in SOURCE_ITEMS:
-        actuals.setdefault(item, (Decimal("0"), Decimal("0")))
+    if set(actuals) != set(SOURCE_ITEMS):
+        return {"error": "Enter all five hen types, including explicit zeros"}
+    if not any(weight for weight, _ in actuals.values()) and not confirm_zero:
+        return {"error": "Confirm that all five live counts are zero"}
 
     try:
         # Serialize same-outlet counts and downstream snapshot refreshes.
@@ -3742,7 +3774,14 @@ def process_day_items(input_date: str, actual_stock: list[dict], db: Session = D
         existing = db.query(models.DailyItemStock).filter_by(
             outlet_id=current_outlet.id, date=target_date
         )
-        replaced_existing = existing.count() > 0
+        records = existing.populate_existing().all()
+        replaced_existing = bool(records)
+        if revision != count_revision(current_outlet.id, target_date, records):
+            db.rollback()
+            return {"error": "Counts changed or form expired. Reload Process Day and review before saving."}
+        if replaced_existing and not confirm_replace:
+            db.rollback()
+            return {"error": "Confirm replacement of saved counts"}
         existing.delete(synchronize_session=False)
         for item, (weight, quantity) in actuals.items():
             db.add(models.DailyItemStock(
@@ -3751,14 +3790,26 @@ def process_day_items(input_date: str, actual_stock: list[dict], db: Session = D
             ))
         history = refresh_stock_snapshots(db, current_outlet.id, target_date)
         snapshot = history.snapshot(target_date)
+        # Production disables autoflush. Persist derived fields before reloading rows.
+        db.flush()
+        saved = existing.populate_existing().all()
+        if len(saved) != len(actuals) or {
+            r.item_type: (r.actual_closing_weight, r.actual_closing_quantity) for r in saved
+        } != actuals:
+            raise ValueError("Saved counts differ from submission")
+        saved_revision = count_revision(current_outlet.id, target_date, saved)
         db.commit()
-    except Exception as exc:
+    except Exception:
         db.rollback()
-        return {"error": "Processing failed", "details": str(exc)}
+        return {"error": "Processing could not be verified. Reload counts before retrying."}
 
     total = snapshot["totals"]
     return {
         "status": "success", "date": str(target_date),
+        "revision": saved_revision,
+        "gross_profit": optional_float(total["gross_profit"]),
+        "adjusted_profit": optional_float(total["adjusted_profit"]),
+        "short_amount": optional_float(total["short_amount"]),
         "replaced_existing": replaced_existing, "warning": snapshot["warning"],
         "items": [{
             "item": row["item"],
@@ -4293,15 +4344,24 @@ def export_report(
                 key = "Opening"
             if key:
                 row[key] += Decimal(event["amount"])
+        # Counts can record a loss even on a day with no sales or purchases.
+        count_days = apply_outlet_scope(db.query(models.DailyItemStock.date), models.DailyItemStock, scope)
+        if start:
+            count_days = count_days.filter(models.DailyItemStock.date >= start)
+        if end:
+            count_days = count_days.filter(models.DailyItemStock.date <= end)
+        for (day,) in count_days.distinct():
+            by_date.setdefault(day, dict.fromkeys(("Sales", "Purchase", "Payment Received", "Payment Paid", "Opening"), 0))
         histories = scoped_stock_histories(db, scope, end or max(by_date, default=pd.Timestamp.today().date()))
         rows = [{
             "Date": format_export_date(day),
             **{key: float(value) for key, value in row.items()},
             "Profit": optional_float(stock_total_for_day(histories, day, "gross_profit")),
+            "Adjusted Profit": optional_float(stock_total_for_day(histories, day, "adjusted_profit")),
         } for day, row in sorted(by_date.items())]
-        columns = ["Date", "Sales", "Purchase", "Profit", "Payment Received", "Payment Paid", "Opening"]
+        columns = ["Date", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening"]
         return report_response(rows, columns, "financial_summary", file_format, "Financial Summary",
-                               meta_rows=["Profit is gross margin using purchase costs; blank means cost data is incomplete."])
+                               meta_rows=["Adjusted Profit = gross profit less stock shortage at cost (plus surplus). Blank means incomplete data."])
 
     if report_type == "outstanding":
         as_of = end or ledger_today()
@@ -4371,8 +4431,10 @@ def export_report(
             "Actual NAG": optional_float(row["actual_closing_quantity"]),
             "Actual Kg": optional_float(row["actual_closing_weight"]),
             "Leakage Kg": optional_float(row["leakage"]),
+            "Leakage NAG": optional_float(row["quantity_leakage"]),
+            "Adjusted Profit": optional_float(row["adjusted_profit"]),
         } for row in snapshot["rows"]]
-        columns = ["Date", "Item", "Opening NAG", "Opening Kg", "Purchase Kg", "Sales Kg", "Live Cut Kg", "Mortality Kg", "Expected Kg", "Actual NAG", "Actual Kg", "Leakage Kg"]
+        columns = ["Date", "Item", "Opening NAG", "Opening Kg", "Purchase Kg", "Sales Kg", "Live Cut Kg", "Mortality Kg", "Expected Kg", "Actual NAG", "Actual Kg", "Leakage Kg", "Leakage NAG", "Adjusted Profit"]
         return report_response(rows, columns, f"inventory_{target}", file_format,
                                f"Live Bird Inventory - {format_export_date(target)}",
                                meta_rows=[snapshot["warning"]] if snapshot["warning"] else [])
@@ -4543,7 +4605,7 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
         histories = scoped_stock_histories(db, scope, target_date)
         stock_totals = {
             key: stock_total_for_day(histories, target_date, key)
-            for key in ("expected_closing_weight", "actual_closing_weight", "leakage", "gross_profit")
+            for key in ("expected_closing_weight", "actual_closing_weight", "leakage", "gross_profit", "adjusted_profit")
         }
         processed_rows = sum(
             sum(1 for row in history.snapshot(target_date)["rows"] if row["actual_closing_weight"] is not None)
@@ -4565,6 +4627,7 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
         "purchase": float(purchase or 0),
         "sales": float(sales or 0),
         "profit": profit,
+        "adjusted_profit": optional_float(stock_totals["adjusted_profit"]),
 
         "expected_stock": optional_float(stock_totals["expected_closing_weight"]),
         "actual_stock": optional_float(stock_totals["actual_closing_weight"]),
@@ -4751,6 +4814,7 @@ def get_trend(start_date: str, end_date: str, db: Session = Depends(get_db), sco
             "sales": row["sales"],
             "purchase": row["purchase"],
             "profit": optional_float(stock_total_for_day(histories, current_date, "gross_profit")),
+            "adjusted_profit": optional_float(stock_total_for_day(histories, current_date, "adjusted_profit")),
             "regular_billing": row["regular_billing"],
             "dressed_billing": row["dressed_billing"]
         })
@@ -4828,6 +4892,7 @@ def analytics_summary(start_date: str, end_date: str, db: Session = Depends(get_
         "sales": float(sales),
         "purchase": float(purchase),
         "profit": optional_float(profit),
+        "adjusted_profit": optional_float(complete_sum(stock_total_for_day(histories, day, "adjusted_profit") for day in days)),
         "received": float(received),
         "paid": float(paid),
         "net_cash": float(received - paid),
@@ -6132,6 +6197,8 @@ def daily_sheet(
     short_quantity = stock_totals["quantity_leakage"]
     short_weight = stock_totals["leakage"]
     short_amount = stock_totals["short_amount"]
+    actual_rate = actual_amount / actual_weight if actual_weight and actual_amount is not None else None
+    short_rate = short_amount / short_weight if short_weight and short_amount is not None else None
     gross_profit = stock_totals["gross_profit"]
 
     retail_credit_bills = apply_outlet_scope(
@@ -6266,6 +6333,7 @@ def daily_sheet(
                 "sales_kg": float(sold), "buy_rate": optional_float(row["rate"]),
                 "sell_rate": optional_float(sale_rate), "spread": optional_float(spread),
                 "gross_profit": optional_float(row["gross_profit"]),
+                "adjusted_profit": optional_float(row["adjusted_profit"]),
             })
 
     total_purchase_rate_value = decimal_ratio(purchase_total_amount, purchase_total_weight) if purchase_total_weight > 0 else None
@@ -6335,8 +6403,9 @@ def daily_sheet(
             "sales": format_sheet_row("LIVE BIRD SALES", live_sales_weight, decimal_ratio(live_sales_amount, live_sales_weight), live_sales_amount, live_sales_quantity),
             "live_cut": format_sheet_row("LIVE BIRDS TAKEN FOR DRESSING", live_cut_weight, None, None, live_cut_quantity),
             "closing_stock": format_sheet_row("CLOSING STOCK", closing_weight, closing_rate, closing_amount, closing_quantity),
-            "actual_stock": format_sheet_row("ACTUAL STOCK", actual_weight, closing_rate, actual_amount, actual_quantity),
-            "short_by": format_sheet_row("SHORT BY", short_weight, closing_rate, short_amount, short_quantity),
+            "actual_stock": format_sheet_row("ACTUAL STOCK", actual_weight, actual_rate, actual_amount, actual_quantity),
+            "short_by": format_sheet_row("SHORT BY", short_weight, short_rate, short_amount, short_quantity),
+            "adjusted_profit": optional_float(stock_totals["adjusted_profit"]),
             "gross_profit": {
                 "rate": optional_float(profit_percent),
                 "total": optional_float(gross_profit)
@@ -6487,6 +6556,13 @@ def daily_sheet(
                 "subvalue": "Live stock cannot be reconciled" if stock_math_invalid else None
             },
             {
+                "label": "Adjusted Profit",
+                "value": optional_float(stock_totals["adjusted_profit"]),
+                "prefix": "₹ ",
+                "display_value": "N/A" if stock_totals["adjusted_profit"] is None else None,
+                "subvalue": "Gross less shortage at cost, plus surplus"
+            },
+            {
                 "label": "Gross Profit",
                 "value": optional_float(profit_percent),
                 "display_value": "N/A" if gross_profit is None else None,
@@ -6545,7 +6621,7 @@ def inventory_by_item(date: str, db: Session = Depends(get_db), scope=Depends(ge
             **{key: optional_float(row[key]) for key in (
                 "opening_weight", "purchase_weight", "sales_weight",
                 "expected_closing_weight", "actual_closing_weight", "leakage",
-                "cut_weight", "mortality_weight",
+                "cut_weight", "mortality_weight", "adjusted_profit", "quantity_leakage", "actual_closing_quantity",
             )},
             "closing_weight": optional_float(row["actual_closing_weight"]),
         } for row in snapshot["rows"]],
@@ -6591,6 +6667,7 @@ def profit_by_item(start_date: str, end_date: str, db: Session = Depends(get_db)
         "sales": float(sum((row["sales_amount"] + row["dressed_sales_amount"] for row in rows), Decimal("0"))),
         "purchase": float(sum((row["purchase_amount"] for row in rows), Decimal("0"))),
         "profit": optional_float(complete_sum(row["gross_profit"] for row in rows)),
+        "adjusted_profit": optional_float(complete_sum(row["adjusted_profit"] for row in rows)),
     } for item, rows in grouped.items() if any(row["sales_amount"] or row["dressed_sales_amount"] or row["purchase_amount"] for row in rows)]
 
 if __name__ == "__main__":

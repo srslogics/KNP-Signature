@@ -129,78 +129,91 @@ async function handleUpload(inputId, endpoint, label, preview = false) {
     }
   }
 
-  async function processDay() {
-    const date = document.getElementById("processDate").value;
-    const rows = Array.from(document.querySelectorAll(".actual-stock-row"))
-      .map(row => ({
-        item_type: row.querySelector(".actualItem")?.value.trim(),
-        actual_quantity: row.querySelector(".actualNag")?.value,
-        actual_weight: row.querySelector(".actualWeight")?.value
-      }))
-      .filter(row => row.item_type && row.actual_weight !== "");
+let processLoadId = 0;
 
-    if (!date || rows.length === 0) {
-      showToast("Enter date and actual stock");
-      return;
-    }
+function matchesProcessCounts(data, date, rows) {
+  return data?.date === date && data.processed && data.revision &&
+    data.items?.length === rows.length && rows.every(row => {
+      const saved = data.items.find(item => item.item === row.item_type);
+      return saved?.actual_nag != null && saved.actual_stock != null &&
+        saved.actual_nag === Number(row.actual_quantity) &&
+        saved.actual_stock === Number(row.actual_weight);
+    });
+}
 
-    const invalidWeight = rows.some(row => Number(row.actual_weight) < 0);
-    const invalidNag = rows.some(row => row.actual_quantity !== "" && Number(row.actual_quantity) < 0);
-    if (invalidWeight || invalidNag) {
-      showToast("Actual stock and NAG cannot be negative");
-      return;
-    }
-
-    showToast("Processing day...");
-    toggleButtons(true);
-    setProcessDaySummary("info", "Saving Process Day...");
-
-    try {
-      const data = await apiCall(
-        `/process-day/items?input_date=${encodeURIComponent(date)}`,
-        "POST",
-        JSON.stringify(rows),
-        { "Content-Type": "application/json" }
-      );
-
-      if (data.error) {
-        showToast(data.error);
-        setUploadStatus("error", data.error);
-        setProcessDaySummary("error", data.error);
-      } else {
-        const wasUpdated = Boolean(data.replaced_existing);
-        const quantityLeakage = Number(data.total_quantity_leakage || 0);
-        const leakageText = data.total_leakage == null ? "Shortage: N/A" : `Shortage: ${Number(data.total_leakage).toLocaleString()} kg${quantityLeakage ? `, ${quantityLeakage.toLocaleString()} NAG` : ""}`;
-        showToast(`${wasUpdated ? "Updated" : "Processed"}. ${leakageText}`);
-        setUploadStatus("success", `Day ${wasUpdated ? "updated" : "processed"}. ${leakageText}`);
-        setProcessDaySummary(
-          "success",
-          `Process Day ${wasUpdated ? "updated" : "saved"} for ${formatProcessDayDisplayDate(data.date || date)}`,
-          [
-            `Hen types saved: ${Array.isArray(data.items) ? data.items.length : rows.length}`,
-            `Expected stock: ${formatProcessMetric(data.total_expected_stock, "kg")} ${formatProcessMetricInline(data.total_expected_nag, "NAG")}`,
-            `Actual stock: ${formatProcessMetric(data.total_actual_stock, "kg")} ${formatProcessMetricInline(data.total_actual_nag, "NAG")}`,
-            `Short by: ${formatProcessMetric(data.total_leakage, "kg")} ${formatProcessMetricInline(data.total_quantity_leakage, "NAG")}`,
-            ...(data.warning ? [data.warning] : [])
-          ]
-        );
-        if (typeof clearOperationalCaches === "function") {
-          clearOperationalCaches();
-        }
-      }
-
-    } catch (e) {
-      console.error(e);
-      showToast("Processing failed");
-      setUploadStatus("error", "Processing failed. Check backend connection and entered stock values.");
-      setProcessDaySummary("error", "Process Day did not save.", [
-        "The day will not update Actual Stock.",
-        "The next day opening stock will also not carry forward until this saves successfully."
-      ]);
-    } finally {
-      toggleButtons(false);
-    }
+async function processDay() {
+  const container = document.getElementById("actualStockRows");
+  const dateField = document.getElementById("processDate");
+  const date = dateField.value;
+  const state = container.countState;
+  if (container.saving) return;
+  if (!state || state.date !== date || state.outlet !== getSelectedOutletId()) {
+    return showToast("Reload counts for this outlet and date first");
   }
+  const rows = Array.from(container.querySelectorAll(".actual-stock-row"), row => ({
+    item_type: row.querySelector(".actualItem").value,
+    actual_quantity: row.querySelector(".actualNag").value,
+    actual_weight: row.querySelector(".actualWeight").value
+  }));
+  if (rows.length !== 5 || rows.some(row => {
+    const nag = Number(row.actual_quantity);
+    const kg = Number(row.actual_weight);
+    return !row.actual_quantity || !row.actual_weight || !Number.isSafeInteger(nag) ||
+      !Number.isFinite(kg) || nag < 0 || kg < 0 || (nag === 0) !== (kg === 0);
+  })) {
+    return showToast("Enter whole NAG and kg for all five types. For no stock enter 0 in both fields.");
+  }
+  const zero = rows.every(row => Number(row.actual_weight) === 0);
+  const prompt = [
+    state.processed ? "Replace existing counts? This also changes the next day's opening." : "",
+    zero ? "All five counts are ZERO." : "",
+    state.warning || "",
+    ...rows.map(r => r.item_type + ": " + r.actual_quantity + " NAG, " + r.actual_weight + " kg")
+  ].filter(Boolean);
+  if (!window.confirm("Save live stock for " + formatProcessDayDisplayDate(date) + "?\n" + prompt.join("\n"))) return;
+
+  const query = new URLSearchParams({ input_date: date, revision: state.revision,
+    confirm_replace: state.processed, confirm_zero: zero });
+  container.saving = true;
+  const controls = [dateField, ...container.querySelectorAll("input"),
+    document.getElementById("processSave"), document.getElementById("processReload")];
+  controls.forEach(control => control.disabled = true);
+  setProcessDaySummary("info", "Saving and verifying counts...");
+  const active = () => container === document.getElementById("actualStockRows") &&
+    dateField.value === date && state.outlet === getSelectedOutletId();
+  try {
+    const result = await apiCall("/process-day/items?" + query, "POST", JSON.stringify(rows),
+      { "Content-Type": "application/json" });
+    if (!active()) return;
+    if (result?.error) {
+      setProcessDaySummary("error", result.error);
+      return;
+    }
+    if (result?.status !== "success" || result.date !== date || !result.revision) throw new Error();
+    const saved = await apiCall("/process-day/items?input_date=" + date);
+    if (!active()) return;
+    if (saved?.revision !== result.revision || saved.outlet_id !== state.outlet_id ||
+        !matchesProcessCounts(saved, date, rows)) throw new Error();
+    container.countState = { ...saved, outlet: state.outlet };
+    const money = value => value == null ? "N/A" : "₹" + value.toLocaleString("en-IN", {maximumFractionDigits: 2});
+    const label = "Verified all five counts for " + formatProcessDayDisplayDate(date);
+    showToast(label);
+    setProcessDaySummary("success", label, [
+      "Expected: " + formatProcessMetric(result.total_expected_stock, "kg") + " " + formatProcessMetricInline(result.total_expected_nag, "NAG"),
+      "Actual: " + formatProcessMetric(result.total_actual_stock, "kg") + " " + formatProcessMetricInline(result.total_actual_nag, "NAG"),
+      "Variance (+ short, − surplus): " + formatProcessMetric(result.total_leakage, "kg") + " " + formatProcessMetricInline(result.total_quantity_leakage, "NAG"),
+      "Gross profit: " + money(result.gross_profit) + " · Variance at cost: " + money(result.short_amount),
+      "Adjusted profit: " + money(result.adjusted_profit),
+      ...(result.warning ? [result.warning] : [])
+    ]);
+  } catch {
+    if (active()) setProcessDaySummary("error", "Save unverified. Reload counts and compare before retrying.");
+  } finally {
+    clearApiCache();
+    container.saving = false;
+    controls.forEach(control => control.disabled = false);
+  }
+}
 
   function formatProcessDayDisplayDate(date) {
     if (!date) return "";
@@ -248,28 +261,6 @@ async function handleUpload(inputId, endpoint, label, preview = false) {
     });
   }
 
-  function addActualStockRow() {
-    return addActualStockRowWithValue("");
-  }
-
-  function addActualStockRowWithValue(itemType = "") {
-    const container = document.getElementById("actualStockRows");
-    if (!container) return;
-    const row = document.createElement("div");
-    row.className = "upload-box actual-stock-row";
-    row.innerHTML = `
-      <input type="text" class="actualItem" placeholder="Hen type" list="itemSuggestions" autocomplete="off" oninput="suggestItems(this)" value="${escapeHtmlAttr(itemType)}">
-      <input type="number" class="actualNag" placeholder="Actual NAG" min="0" step="1" value="0">
-      <input type="number" class="actualWeight" placeholder="Actual stock (kg)" min="0" step="0.01" value="0">
-      <button type="button" class="row-remove-button" onclick="removeActualStockRow(this)">Remove</button>
-    `;
-    container.appendChild(row);
-  }
-
-  function removeActualStockRow(button) {
-    button.closest(".actual-stock-row")?.remove();
-  }
-
 function initManualEntryRows() {
   if (document.getElementById("dealerEntryRows")?.children.length === 0) addDealerEntryRow();
   if (document.getElementById("vendorEntryRows")?.children.length === 0) addVendorEntryRow();
@@ -311,27 +302,41 @@ function upgradeManualWhatsappActions() {
 
 async function loadTrackedActualStockRows() {
   const container = document.getElementById("actualStockRows");
-  if (!container) return;
-
+  if (!container || container.saving) return;
+  const date = document.getElementById("processDate").value;
+  const outlet = getSelectedOutletId();
+  const id = ++processLoadId;
+  container.countState = null;
+  container.replaceChildren();
+  setProcessDaySummary("info", "Loading counts...");
+  const active = () => id === processLoadId && container === document.getElementById("actualStockRows");
   try {
-    const data = await apiCall("/items/tracked");
-    if (data?.error) {
-      if (container.children.length === 0) addActualStockRowWithValue("");
-      return;
+    const data = await apiCall("/process-day/items?input_date=" + date);
+    if (!active()) return;
+    if (data?.date !== date || !data.revision || data.items?.length !== 5 ||
+        (outlet && data.outlet_id !== outlet) ||
+        outlet !== getSelectedOutletId()) throw new Error();
+    for (const item of data.items) {
+      const row = document.createElement("div");
+      row.className = "upload-box actual-stock-row";
+      row.innerHTML = `
+        <input class="actualItem" readonly aria-label="Hen type">
+        <input type="number" class="actualNag" placeholder="Actual NAG" min="0" step="1" required>
+        <input type="number" class="actualWeight" placeholder="Actual kg" min="0" step="any" required>`;
+      row.querySelector(".actualItem").value = item.item;
+      const nag = row.querySelector(".actualNag");
+      const kg = row.querySelector(".actualWeight");
+      nag.value = item.actual_nag ?? "";
+      kg.value = item.actual_stock ?? "";
+      nag.setAttribute("aria-label", item.item + " actual NAG");
+      kg.setAttribute("aria-label", item.item + " actual kg");
+      container.appendChild(row);
     }
-
-    const items = Array.isArray(data?.items) ? data.items.filter(Boolean) : [];
-    container.innerHTML = "";
-
-    if (!items.length) {
-      addActualStockRowWithValue("");
-      return;
-    }
-
-    items.forEach(item => addActualStockRowWithValue(item));
-  } catch (error) {
-    console.error(error);
-    if (container.children.length === 0) addActualStockRowWithValue("");
+    container.countState = { ...data, outlet };
+    setProcessDaySummary("info", data.processed ? "Saved counts loaded. Review before replacing." :
+      "Enter all five counts. Enter 0 for both fields when a type is absent.", [data.warning].filter(Boolean));
+  } catch {
+    if (active()) setProcessDaySummary("error", "Cannot load counts. Select one outlet and a valid date, then reload.");
   }
 }
 

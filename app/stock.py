@@ -1,5 +1,6 @@
 """Live-bird reconciliation. Counts come only from the preceding day's actuals."""
 
+import hashlib
 from collections import defaultdict, deque
 from datetime import timedelta
 from decimal import Decimal
@@ -44,6 +45,13 @@ def stock_value(weight, rate):
     if weight == 0:
         return ZERO
     return None if weight is None or rate is None else weight * rate
+
+
+def count_revision(outlet_id, day, records):
+    # A replaced count receives new row IDs, even when corrected back to its old values.
+    rows = sorted((str(r.id), r.item_type, str(r.actual_closing_quantity), str(r.actual_closing_weight))
+                  for r in records)
+    return hashlib.sha256(repr((str(outlet_id), str(day), rows)).encode()).hexdigest()
 
 
 class StockHistory:
@@ -245,13 +253,22 @@ class StockHistory:
                 for key in ("expected_closing_weight", "expected_closing_quantity", "leakage", "quantity_leakage", "gross_profit", "closing_amount", "short_amount"):
                     row[key] = None
 
+        for row in rows.values():
+            # Positive variance is a shortage. A surplus has negative cost.
+            expected = row["expected_closing_weight"]
+            row["adjusted_profit"] = (
+                difference(row["gross_profit"], row["short_amount"])
+                if expected is not None and expected >= 0 else None
+            )
+
         keys = [key for key in next(iter(rows.values())) if key not in ("item", "rate", "opening_rate")]
         totals = {key: complete_sum(row[key] for row in rows.values()) for key in keys}
         totals["gross_profit"] = complete_sum([totals["gross_profit"], extra_revenue])
         if unknown_movements:
             for key in ("expected_closing_weight", "expected_closing_quantity", "leakage", "quantity_leakage", "gross_profit", "closing_amount", "short_amount"):
                 totals[key] = None
-        if totals["opening_weight"] is None:
+        totals["adjusted_profit"] = complete_sum([totals["adjusted_profit"], extra_revenue])
+        if totals["opening_weight"] is None or totals["opening_quantity"] is None:
             warnings.append(f"Live opening count is incomplete for {previous:%d/%m/%Y}.")
         if any(key not in SOURCE_ITEMS for key in self.actuals.get(day, {})):
             warnings.append("Actual stock contains an unmapped hen type; re-enter the five live-bird counts.")

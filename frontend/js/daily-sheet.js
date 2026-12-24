@@ -247,6 +247,8 @@ function createFinalSummarySection(summary) {
     <span>Gross Profit</span>
     <h2>${formatMetricDisplay(summary.gross_profit?.rate, "%")}</h2>
     <p>${formatMoneyCompact(summary.gross_profit?.total)}</p>
+    <span>Adjusted Profit</span>
+    <p>${formatMoneyCompact(summary.adjusted_profit)}</p>
   `;
   wrapper.appendChild(profitCard);
 
@@ -719,7 +721,7 @@ function createItemPerformanceSection(title, rows) {
         <th>Buy Rate</th>
         <th>Sale Rate</th>
         <th>Spread</th>
-        <th>Est. Profit</th>
+        <th>Gross Profit</th><th>Adjusted Profit</th>
       </tr>
     </thead>
   `;
@@ -734,6 +736,7 @@ function createItemPerformanceSection(title, rows) {
     appendDailyCell(tr, formatNumber(row.sell_rate));
     appendDailyCell(tr, formatNumber(row.spread));
     appendDailyCell(tr, formatMoneyCompact(row.gross_profit));
+    appendDailyCell(tr, formatMoneyCompact(row.adjusted_profit));
     body.appendChild(tr);
   });
 

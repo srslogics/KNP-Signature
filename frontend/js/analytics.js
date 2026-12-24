@@ -58,6 +58,7 @@ function renderAnalyticsSummary(summary) {
 
   setText("analyticsSales", formatMoney(summary.sales));
   setText("analyticsPurchase", formatMoney(summary.purchase));
+  setText("analyticsAdjustedProfit", summary.adjusted_profit == null ? "N/A" : formatMoney(summary.adjusted_profit));
   setText("analyticsProfit", summary.profit == null ? "N/A" : formatMoney(summary.profit));
   setText("analyticsCash", formatMoney(summary.net_cash));
 }
@@ -74,6 +75,8 @@ async function loadAnalyticsPart(url, fallback, renderer, requestToken) {
 
 function resetAnalyticsView() {
     if (!isActivePage("analytics")) return;
+    setText("analyticsAdjustedProfit", "N/A");
+    setText("analyticsProfit", "N/A");
     destroyAnalyticsCharts();
 
     ["trendChart", "cashFlowChart", "leakageChart", "itemVolumeChart", "debtorChart", "paymentModeChart", "profitByItemChart"].forEach(id => {
@@ -128,7 +131,8 @@ function renderTrendCharts(trend) {
           datasets: [
             { label: "Sales", data: sales, backgroundColor: "#2f7f96" },
             { label: "Purchase", data: purchase, backgroundColor: "#b7791f" },
-            { label: "Profit", data: profit, backgroundColor: "#1f7a5c" }
+            { label: "Adjusted Profit", data: trend.map(d => d.adjusted_profit ?? null), backgroundColor: "#645395" },
+            { label: "Gross Profit", data: profit, backgroundColor: "#1f7a5c" }
           ]
         },
         options: {
@@ -260,7 +264,11 @@ function renderProfitByItemChart(profitByItem) {
         data: {
           labels: profitByItem.map(d => d.item),
           datasets: [{
-            label: "Profit",
+            label: "Adjusted Profit",
+            data: profitByItem.map(d => d.adjusted_profit ?? null),
+            backgroundColor: "#645395"
+          }, {
+            label: "Gross Profit",
             data: profitByItem.map(d => d.profit ?? null),
             backgroundColor: "#23785b"
           }]

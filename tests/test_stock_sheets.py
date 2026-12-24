@@ -45,8 +45,16 @@ def sheet(endpoints, db, outlet, day=DAY, kind="stock"):
     return endpoints["daily_sheet"](str(day), kind, db, None, scope(outlet))
 
 
+def counts(kg):
+    return [{"item_type": name, "actual_weight": kg if name == "BB" else 0,
+             "actual_quantity": 40 if name == "BB" and kg else 0} for name in SOURCE_ITEMS]
+
+
 def process(endpoints, db, outlet, kg=80, day=DAY, item="BB"):
-    result = endpoints["process_day_items"](str(day), [{"item_type": item, "actual_weight": kg, "actual_quantity": 40}], db, outlet)
+    rows = counts(kg)
+    rows[0]["item_type"] = item
+    state = endpoints["read_process_day"](str(day), db, outlet)
+    result = endpoints["process_day_items"](str(day), rows, db, outlet, state["revision"], True, True)
     assert result.get("status") == "success", result
     return result
 
@@ -286,7 +294,7 @@ def test_duplicate_alias_counts_are_rejected_without_replacing_actuals(db, endpo
     o = outlet(db)
     process(endpoints, db, o, 80)
     data = endpoints["process_day_items"](str(DAY), [
-        {"item_type": "BB", "actual_weight": 10},
+        {"item_type": "BB", "actual_weight": 10, "actual_quantity": 5},
         {"item_type": "BB HOTEL", "actual_weight": 20},
     ], db, o)
     assert "Duplicate" in data["error"]
@@ -375,3 +383,104 @@ def test_dressed_stock_is_consumed_by_source_even_with_autoflush_disabled(db, en
     result = endpoints["create_dressed_stock_entries"]({"rows": rows}, str(DAY), db, shop)
     assert result["rows_inserted"] == 2
     assert {x.item_name: x.remaining_dressed_weight for x in db.query(models.DressedStockEntry)} == {"BB": 8, "CB": 5}
+
+
+@pytest.mark.parametrize("kg,adjusted", [(78, 0), (80, 200), (82, 400)])
+def test_adjusted_profit_includes_signed_variance_once(db, endpoints, kg, adjusted):
+    o = outlet(db)
+    opening(db, o, 0, 0)
+    txn(db, o, "PURCHASE", 150, 100, quantity=75)
+    txn(db, o, "SALE", 60, 120, quantity=30)
+    txn(db, o, "MORTALITY", 10, category="SHOP MORTALITY", quantity=5)
+    assert endpoints["get_dashboard"](str(DAY), db, scope(o))["adjusted_profit"] is None
+    saved = process(endpoints, db, o, kg)
+    assert saved["short_amount"] == (80 - kg) * 100
+    assert saved["gross_profit"] == 200
+    day = str(DAY)
+    data = sheet(endpoints, db, o)
+    for source in (saved, data["final_stock"], data["business_controls"]["item_performance"][0],
+                   endpoints["get_dashboard"](day, db, scope(o)),
+                   endpoints["analytics_summary"](day, day, db, scope(o)),
+                   endpoints["get_trend"](day, day, db, scope(o))[0],
+                   endpoints["profit_by_item"](day, day, db, scope(o))[0]):
+        assert source["adjusted_profit"] == adjusted
+    assert report(endpoints, db, o, "inventory")["rows"][0]["Adjusted Profit"] == adjusted
+    summary = report(endpoints, db, o, "summary")["rows"][-1]
+    assert summary["Profit"] == 200 and summary["Adjusted Profit"] == adjusted
+    excel = endpoints["build_daily_sheet_export_report"](data, "stock", DAY)
+    assert next(r[5] for r in load_workbook(BytesIO(excel.body)).active.values if r[1] == "Adjusted Profit") == adjusted
+
+
+def test_count_only_day_and_revised_profit(db, endpoints):
+    o = outlet(db)
+    opening(db, o)
+    txn(db, o, "PURCHASE", 100, 100, date=DAY - timedelta(days=1))
+    process(endpoints, db, o, 99)
+    assert report(endpoints, db, o, "summary")["rows"][-1]["Adjusted Profit"] == -100
+    process(endpoints, db, o, 98)
+    assert report(endpoints, db, o, "summary")["rows"][-1]["Adjusted Profit"] == -200
+    assert endpoints["analytics_summary"](str(DAY), str(DAY + timedelta(days=1)), db, scope(o))["adjusted_profit"] is None
+
+
+def test_revision_and_explicit_zero_required(db, endpoints):
+    o = outlet(db)
+    def read(shop):
+        return endpoints["read_process_day"](str(DAY), db, shop)
+    def save(kg, revision, replace=False, zero=False):
+        return endpoints["process_day_items"](str(DAY), counts(kg), db, o, revision, replace, zero)
+    initial = read(o)
+    assert not initial["processed"] and initial["warning"]
+    assert all(row["actual_stock"] is None for row in initial["items"])
+    assert "error" in save(80, read(outlet(db))["revision"])
+    saved = save(80, initial["revision"])
+    assert saved["adjusted_profit"] is None
+    rev = saved["revision"]
+    assert "error" in save(75, initial["revision"], True)
+    assert "error" in save(75, rev)
+    assert "error" in save(0, rev, True)
+    assert read(o)["items"][0]["actual_stock"] == 80
+    assert save(0, rev, True, True)["total_actual_stock"] == 0
+    assert read(o)["items"][0]["actual_stock"] == 0
+
+
+@pytest.mark.parametrize("field,value", [("actual_weight", ""), ("actual_quantity", None),
+    ("actual_quantity", 0), ("actual_quantity", 1.5), ("actual_weight", "NaN"), ("missing", None)])
+def test_incomplete_replacement_preserves_counts(db, endpoints, field, value):
+    o = outlet(db)
+    rev = process(endpoints, db, o)["revision"]
+    rows = counts(45)
+    if field == "missing":
+        rows.pop()
+    else:
+        rows[0][field] = value
+    assert "error" in endpoints["process_day_items"](str(DAY), rows, db, o, rev, True, True)
+    assert endpoints["read_process_day"](str(DAY), db, o)["revision"] == rev
+
+
+def test_failed_snapshot_refresh_rolls_back_replacement(db, endpoints, monkeypatch):
+    o = outlet(db)
+    rev = process(endpoints, db, o)["revision"]
+    def fail(*args):
+        db.flush()
+        raise RuntimeError("test failure")
+    monkeypatch.setitem(endpoints, "refresh_stock_snapshots", fail)
+    assert "error" in endpoints["process_day_items"](str(DAY), counts(15), db, o, rev, True)
+    assert endpoints["read_process_day"](str(DAY), db, o)["revision"] == rev
+
+
+def test_mixed_rates_and_persisted_variance_without_autoflush(db, endpoints):
+    db.autoflush = False
+    o = outlet(db)
+    opening(db, o, 0, 0)
+    txn(db, o, "PURCHASE", 100, 100, quantity=50)
+    txn(db, o, "PURCHASE", 100, 150, quantity=50, item_type="CB")
+    rows = counts(80)
+    rows[1].update(actual_weight=100, actual_quantity=50)
+    rev = endpoints["read_process_day"](str(DAY), db, o)["revision"]
+    saved = endpoints["process_day_items"](str(DAY), rows, db, o, rev)
+    assert saved["adjusted_profit"] == -2000
+    db.expire_all()
+    assert db.query(models.DailyItemStock).filter_by(outlet_id=o.id, date=DAY, item_type="BB").one().leakage == 20
+    final = sheet(endpoints, db, o)["final_stock"]
+    assert final["short_by"]["rate"] == 100
+    assert final["actual_stock"]["rate"] == pytest.approx(23000 / 180)

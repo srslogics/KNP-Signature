@@ -666,18 +666,11 @@ function loadPage(page) {
               <span>Hen Type</span>
               <span>Actual NAG</span>
               <span>Actual Stock (kg)</span>
-              <span>Action</span>
             </div>
-            <div id="actualStockRows" class="stock-rows">
-              <div class="upload-box actual-stock-row">
-                <input type="text" class="actualItem" placeholder="Hen type" list="itemSuggestions" autocomplete="off" oninput="suggestItems(this)">
-                <input type="number" class="actualNag" placeholder="Actual NAG" min="0" step="1">
-                <input type="number" class="actualWeight" placeholder="Actual stock (kg)" min="0" step="0.01">
-              </div>
-            </div>
+            <div id="actualStockRows" class="stock-rows"></div>
             <div class="upload-box upload-actions">
-              <button onclick="addActualStockRow()">Add Hen Type</button>
-              <button onclick="processDay()">Process</button>
+              <button id="processReload" onclick="loadTrackedActualStockRows()">Reload counts</button>
+              <button id="processSave" onclick="processDay()">Process</button>
             </div>
             <div id="processDaySummary" class="notice upload-status" style="display:none;"></div>
           </div>
@@ -718,12 +711,14 @@ function loadPage(page) {
         if (processDate) processDate.value = formatDateInput(new Date());
         if (uploadWorkingDate && processDate) {
           uploadWorkingDate.addEventListener("change", () => {
-            if (!processDate.dataset.touched || processDate.dataset.touched === "false") {
+            if (!processDate.disabled && !processDate.dataset.touched && processDate.value !== uploadWorkingDate.value) {
               processDate.value = uploadWorkingDate.value;
+              loadTrackedActualStockRows();
             }
           });
           processDate.addEventListener("change", () => {
             processDate.dataset.touched = "true";
+            loadTrackedActualStockRows();
           });
         }
         if (typeof initManualEntryRows === "function") {
@@ -800,6 +795,7 @@ function loadPage(page) {
           <details class="dashboard-more collapsible-section">
             <summary class="section-summary">More daily figures</summary>
             <div class="dashboard-mini-grid dashboard-ops-grid">
+              <div class="dashboard-mini-card"><span>Adjusted Profit</span><h2 id="adjustedProfit">N/A</h2><small>Gross less shortage at cost, plus surplus</small></div>
               <div class="dashboard-mini-card"><span>Gross Profit</span><h2 id="profit">N/A</h2></div>
               <div class="dashboard-mini-card"><span>Net position</span><h2 id="outstanding">₹ 0</h2></div>
               <div class="dashboard-mini-card" id="unclassifiedBalanceCard" hidden><span>Unclassified carried balance</span><h2 id="unclassifiedBalance">₹ 0</h2></div>
@@ -827,7 +823,7 @@ function loadPage(page) {
               <div class="dashboard-card-head">
                 <div>
                   <span>Margin</span>
-                  <h2>Gross Profit Trend</h2>
+                  <h2>Gross and Adjusted Profit Trend</h2>
                 </div>
               </div>
               <canvas id="profitChart"></canvas>
@@ -1436,6 +1432,11 @@ function loadPage(page) {
               <h2 id="analyticsPurchase">₹ 0</h2>
             </div>
             <div class="metric profit">
+              <span>Adjusted Profit</span>
+              <h2 id="analyticsAdjustedProfit">N/A</h2>
+              <small>Requires complete stock data for the period</small>
+            </div>
+            <div class="metric profit">
               <span>Gross Profit</span>
               <h2 id="analyticsProfit">N/A</h2>
             </div>
@@ -1510,7 +1511,7 @@ function loadPage(page) {
             <div class="dashboard-card-head">
               <div>
                 <span>Margin</span>
-                <h2>Gross Profit By Hen Type</h2>
+                <h2>Gross and Adjusted Profit by Hen Type</h2>
               </div>
             </div>
             <canvas id="profitByItemChart"></canvas>

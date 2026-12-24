@@ -198,7 +198,7 @@ function formatReportImageValue(column, value) {
   if (typeof value !== "number") return String(value);
 
   const moneyColumns = new Set([
-    "Amount", "Balance", "Rate", "Sales", "Purchase", "Profit",
+    "Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit",
     "Payment Received", "Payment Paid", "Opening", "Receivable",
     "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total",
     "Debit", "Credit", "Account Balance", "Net", "Bill Amount", "Paid", "Outstanding"

@@ -1,19 +1,19 @@
-const SHELL_CACHE = "knp-shell-v20261225-2";
-const STATIC_CACHE = "knp-static-v20261225-2";
+const SHELL_CACHE = "knp-shell-v20261225-3";
+const STATIC_CACHE = "knp-static-v20261225-3";
 
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./css/style.css?v=20260904-1",
+  "./css/style.css?v=20261225-3",
   "./js/api.js?v=20261221-1",
-  "./js/app.js?v=20261225-2",
-  "./js/upload.js?v=20261221-1",
-  "./js/dashboard.js?v=20261225-2",
+  "./js/app.js?v=20261225-3",
+  "./js/upload.js?v=20261225-3",
+  "./js/dashboard.js?v=20261225-3",
   "./js/ledger.js?v=20261221-1",
-  "./js/analytics.js?v=20260903-1",
-  "./js/retail.js?v=20261225-2",
-  "./js/daily-sheet.js?v=20261221-1",
-  "./js/reports.js?v=20260903-1",
+  "./js/analytics.js?v=20261225-3",
+  "./js/retail.js?v=20261225-3",
+  "./js/daily-sheet.js?v=20261225-3",
+  "./js/reports.js?v=20261225-3",
   "./assets/srs-logics-logo-small.png?v=20260515-1",
   "./assets/srs-logics-logo.png?v=20260515-1",
   "./manifest.webmanifest?v=20260803-1"

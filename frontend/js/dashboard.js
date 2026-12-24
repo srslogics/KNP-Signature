@@ -25,6 +25,7 @@ async function loadDashboard() {
     setValue("sales", data.sales);
     setValue("purchase", data.purchase);
     setValue("profit", data.profit);
+    setValue("adjustedProfit", data.adjusted_profit);
     setKgValue("leakage", data.leakage);
     setValue("receivable", data.receivable);
     setValue("payable", data.payable);
@@ -156,6 +157,11 @@ function renderCharts(trend) {
         labels: dates,
         datasets: [
           {
+            label: "Adjusted Profit",
+            data: trend.map(d => d.adjusted_profit ?? null),
+            borderColor: "#b7791f",
+            borderDash: [5, 4]
+          }, {
             label: "Gross Profit",
             data: profit,
             borderColor: "#23785b",
