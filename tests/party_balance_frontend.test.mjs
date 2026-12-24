@@ -126,26 +126,12 @@ test("cached reports follow outlet, user, and subsequent writes", async () => {
   assert.equal(await read(), 5);
 });
 
-test("offline sync keeps other outlets and newly queued bills", async () => {
-  let queue = [{id:"local-1",outlet_id:"one",request_id:"key"}, {id:"local-2",outlet_id:"two"}];
-  const app = context({navigator:{onLine:true},getSelectedOutletId:()=>"one",
-    localStorage:{getItem:()=>JSON.stringify(queue),setItem:(_,v)=>{queue=JSON.parse(v);}},
-    apiCall:async (_,method,body)=>{
-      assert.equal(JSON.parse(body).request_id,"key");
-      queue.push({id:"local-3",outlet_id:"one"});
-      return {bill:{id:"key"}};
-    }});
-  vm.runInContext(source("retail"), app);
-  for (const fn of ["renderRetailOfflineBanner","loadRetailBills","refreshRetailBillNumber","loadDressedStock"]) app[fn]=()=>{};
-  await app.syncPendingRetailBills(true);
-  assert.deepEqual(queue.map(b=>b.id),["local-2","local-3"]);
-});
-
 test('part payment validates the entered amount before save or offline sync', async () => {
   const fields = {date:'2026-12-25', settlementType:'partial', paymentMode:'Cash', customerName:'Buyer'};
   const messages = [];
   const requests = [];
   const app = context({
+    document:{getElementById:()=>null}, localStorage: billingStorage(),
     showToast: msg => messages.push(msg),
     getSelectedOutletId: () => 'outlet',
     apiCall: async (url, method, body) => {
@@ -155,7 +141,7 @@ test('part payment validates the entered amount before save or offline sync', as
   });
   vm.runInContext(source('retail'), app);
   app.retailField = (_, key) => ({value:fields[key] || ''});
-  app.collectRetailItemsFromForm = () => [{amount:820}];
+  app.collectRetailItemsFromForm = () => [{item_name:'BB', quantity:1, amount:820}];
   app.getRetailPartyBalance = () => 0;
   app.draftRequest = () => ({id:'test'});
   for (const amount of ['', '0', '-1', '820', '900']) {
@@ -170,4 +156,129 @@ test('part payment validates the entered amount before save or offline sync', as
   assert.equal(requests[0].settlement_type, 'partial');
   assert.equal(requests[0].paid_amount, 300);
   assert.equal(requests[0].payment_mode, 'Cash');
+});
+
+function billingStorage() {
+  const data = new Map();
+  return {
+    get length() { return data.size; },
+    key:i=>Array.from(data.keys())[i],
+    getItem:k=>data.get(k) ?? null,
+    setItem:(k,v)=>data.set(k,v),
+    removeItem:k=>data.delete(k)
+  };
+}
+
+const draft = {
+  outlet_id:'one', date:'2026-12-25', bill_number:'1', customer_name:'Buyer',
+  payment_mode:'Cash', paid_amount:300, total_amount:820, outstanding_amount:520, ice_amount:0,
+  settlement_type:'partial', items:[{item_name:'BB', quantity:1, weight:2, amount:820, unit:'KGS', line_type:'STANDARD'}]
+};
+
+function billing(apiCall, localStorage=billingStorage()) {
+  const messages = [];
+  const app = context({navigator:{onLine:true}, getSelectedOutletId:()=>'one', localStorage,
+    document:{getElementById:()=>null}, apiCall, messages, showToast:s=>messages.push(s),
+    console:{warn(){},error(){}}});
+  vm.runInContext(source('retail'), app);
+  app.draftRequest = () => ({id:'key'});
+  app.buildRetailBillFromForm = () => ({...draft});
+  for (const name of ['renderRetailPreview','renderRetailBillHistory','rememberRetailBillInHistory']) app[name]=()=>{};
+  return app;
+}
+
+const success = {status:'success', verified:true, bill:{...draft, id:'key', bill_number:'21'}};
+
+test('only a verified match clears a pending bill across a reload', async () => {
+  const storage = billingStorage();
+  const app = billing(async()=>{throw Error('Failed to fetch');},storage);
+  await app.saveRetailBill();
+  assert.match(app.messages.at(-1), /Pending confirmation/);
+  const retry = billing(null,storage);
+  const pending = retry.getPendingRetailBills();
+  assert.equal(pending.length,1);
+  assert.match(retry.pendingNotice(pending), /820.00.*520.00/);
+  for (const response of [{},null,{error:'already exists'}, {...success,verified:false},
+      ...[{id:'wrong'},{date:'2026-12-26'},{outlet_id:'other'},{paid_amount:290},
+        {total_amount:830},{items:[]},{customer_name:'Other'},{payment_mode:'Credit'}]
+        .map(fields=>({...success,bill:{...success.bill,...fields}}))]) {
+    retry.apiCall = async()=>response;
+    await retry.syncPendingRetailBills(true);
+    assert.equal(retry.getPendingRetailBills().length,1);
+  }
+  retry.apiCall = async (url,method,body) => {
+    assert.equal(JSON.parse(body).request_id,'key');
+    retry.queueRetailBillForSync({...draft,request_id:'different'});
+    return success;
+  };
+  retry.queueRetailBillForSync({...draft,request_id:'other',outlet_id:'two'});
+  await retry.syncPendingRetailBills();
+  assert.deepEqual(Array.from(retry.allPendingRetailBills(), b=>b.request_id).sort(),['different','other']);
+});
+
+test('an empty success response never triggers a saved toast',async()=>{
+  const app=billing(async()=>({}));
+  await app.saveRetailBill();
+  assert.equal(app.messages.some(m=>/saved/i.test(m)),false);
+  assert.equal(app.getPendingRetailBills().length,1);
+});
+
+test('save persists before network request and clears only on confirmation',async()=>{
+  let stored;
+  const app=billing(async()=>{stored=app.getPendingRetailBills().length;return success;});
+  await app.saveRetailBill();
+  assert.equal(stored,1);
+  assert.equal(app.getPendingRetailBills().length,0);
+  assert.match(app.messages.at(-1),/21 saved and verified/);
+});
+
+test('storage failure prevents transmission and false success',async()=>{
+  let called=false;
+  const app=billing(async()=>{called=true;}, {getItem:()=>null,setItem(){throw Error('quota');}});
+  await app.saveRetailBill();
+  assert.equal(called,false);
+  assert.match(app.messages.at(-1),/Not sent/);
+});
+
+test('partially filled rows are not silently filtered out',()=>{
+  const row=values=>({dataset:{lineType:'STANDARD'},querySelector:key=>({value:values[key]||''})});
+  const app=billing(null);
+  app.isCombinedRetailBillingPage=()=>true;
+  app.document.querySelectorAll=selector=>selector.includes('Regular')?
+    [row({'.retailItemName':'BB','.retailQty':'1','.retailAmount':'100'}),row({}),row({'.retailAmount':'40'})]:[];
+  const items=app.collectRetailItemsFromForm('regular');
+  assert.equal(items.length,2);
+  assert.match(app.retailLineError(items),/Item 2/);
+  assert.match(app.retailLineError([{line_type:'DRESSED',item_name:'D',weight:0,amount:50}]),/weight/);
+});
+
+test('existing offline queue keeps rejected rows and other outlets',async()=>{
+  const store=billingStorage();
+  const first={...draft,id:'local-key',request_id:'key'};
+  const second={...draft,id:'local-2',request_id:'2',outlet_id:'two'};
+  store.setItem('stockpilot.retail.pending',JSON.stringify([first,second]));
+  const app=billing(async()=>({error:'Conflict',conflict:true}),store);
+  await app.syncPendingRetailBills(true);
+  assert.equal(app.allPendingRetailBills().length,2);
+  app.apiCall=async()=>success;
+  await app.syncPendingRetailBills(true);
+  assert.deepEqual(Array.from(app.allPendingRetailBills(),b=>b.id),['local-2']);
+});
+
+test('dashboard shows pending exposure separately and expands discrepancies',async()=>{
+  const app=billing(async()=>({date:draft.date,count:1,billed:820,received:300,
+    sales:0,outstanding:520,issues:[{number:'7',outlet:'Main',amount:820,reason:'Missing posting'}]}));
+  const summary={}, span={}, details={rows:[],replaceChildren(){this.rows=[];},appendChild(el){this.rows.push(el)}};
+  const panel={querySelector:s=>s==='summary'?summary:details};
+  const warning={querySelector:()=>span};
+  app.window={addEventListener(){}};
+  app.document={getElementById:id=>id==='pendingBilling'?warning:panel,createElement:()=>({})};
+  vm.runInContext(source('dashboard'),app);
+  app.queueRetailBillForSync({...draft,request_id:'key'});
+  app.showPendingBilling();
+  assert.equal(warning.hidden,false);
+  assert.match(span.textContent,/820.00.*520.00/);
+  await app.loadDailyBillCheck(draft.date,0);
+  assert.equal(panel.open,true);
+  assert.match(details.rows.at(-1).textContent,/Bill 7.*Missing posting/);
 });

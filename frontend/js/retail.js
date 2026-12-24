@@ -262,6 +262,11 @@ function retailField(mode, field) {
 }
 
 async function initRetailPage() {
+  // A fresh form must never retain the edit target from a previous page.
+  currentRetailBill = null;
+  currentPaymentReceipt = null;
+  billRequest = null;
+  receiptRequest = null;
   retailPageBootstrapped = false;
   paymentReceiptHistoryLoaded = false;
   dressedStockLoadedForDate = "";
@@ -1315,6 +1320,8 @@ function collectRetailItemsFromForm(mode = retailBillingMode) {
     : [mode === "dressed" ? "#retailDressedRows .retail-item-row" : "#retailRegularRows .retail-item-row"];
 
   return selectors.flatMap(selector => Array.from(document.querySelectorAll(selector)))
+    .filter(row => [".retailItemName", ".retailQty", ".retailWeight", ".retailRate", ".retailAmount"]
+      .some(key => row.querySelector(key)?.value?.trim() || row.querySelector(key)?.validity?.badInput))
     .map(row => {
       const lineType = getRetailRowLineType(row);
       const quantity = lineType === "DRESSED" ? 0 : Number(row.querySelector(".retailQty")?.value || 0);
@@ -1330,8 +1337,21 @@ function collectRetailItemsFromForm(mode = retailBillingMode) {
         rate: Number(row.querySelector(".retailRate")?.value || 0),
         amount: Number(row.querySelector(".retailAmount")?.value || 0)
       };
-    })
-    .filter(item => item.item_name && (item.line_type === "DRESSED" ? item.weight > 0 : (item.quantity > 0 || item.weight > 0)));
+    });
+}
+
+function retailLineError(items) {
+  for (const [i, line] of items.entries()) {
+    const label = "Item " + (i + 1) + ": ";
+    if (!line.item_name) return label + "enter an item name or remove the row.";
+    if (line.line_type === "DRESSED") {
+      if (!(line.weight > 0)) return label + "enter the dressed weight.";
+    } else if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+      return label + "enter a positive whole NAG.";
+    }
+    if (line.rate < 0 || line.weight < 0 || !(line.amount > 0)) return label + "check weight, rate and amount.";
+  }
+  return "";
 }
 
 function buildRetailBillFromForm(mode = retailBillingMode) {
@@ -1362,7 +1382,7 @@ function buildRetailBillFromForm(mode = retailBillingMode) {
     customer_phone: retailField(mode, "customerPhone")?.value.trim() || "",
     customer_address: retailField(mode, "customerAddress")?.value.trim() || "",
     settlement_type: settlementType,
-    payment_mode: paymentMode,
+    payment_mode: settlementType === "credit" ? "Credit" : paymentMode,
     paid_amount: paidAmount,
     outstanding_amount: outstandingAmount,
     party_balance: partyBalance,
@@ -1546,7 +1566,8 @@ function renderRetailPreview(bill, isDraft = false) {
     return;
   }
 
-  const error = isDraft && retailSettlementError(bill);
+  const error = (bill.local_only || (isDraft && currentRetailBill?.local_only)) ? "Pending confirmation. Sync before printing or sharing." :
+    isDraft && (retailLineError(bill.items) || retailSettlementError(bill));
   if (error) {
     preview.textContent = error;
     return;
@@ -1572,7 +1593,7 @@ let receiptRequest = null;
 let billRequest = null;
 
 function draftRequest(previous, draft) {
-  const { time, old_balance, bill_number, receipt_number, ...fields } = draft;
+  const { time, old_balance, party_balance, bill_number, receipt_number, ...fields } = draft;
   const signature = JSON.stringify([getSelectedOutletId(), fields]);
   return previous?.signature === signature ? previous : { signature, id: crypto.randomUUID() };
 }
@@ -1589,6 +1610,7 @@ async function saveRetailBill(options = {}) {
 
 async function submitRetailBill(options) {
   const { autoStartNext = false } = options;
+  const form = retailField(retailBillingMode, "date");
   const draft = buildRetailBillFromForm(retailBillingMode);
 
   if (!draft.date) {
@@ -1601,7 +1623,7 @@ async function submitRetailBill(options) {
     return;
   }
 
-  const settlementError = retailSettlementError(draft);
+  const settlementError = retailLineError(draft.items) || retailSettlementError(draft);
   if (settlementError) {
     showToast(settlementError);
     return null;
@@ -1618,86 +1640,83 @@ async function submitRetailBill(options) {
   }
   const isEditing = Boolean(currentRetailBill?.id);
   const outlet = getSelectedOutletId();
-  let submitted = false;
-  try {
-    if (!isEditing) {
+  if (draft.ice_amount < 0 || !Number.isFinite(draft.ice_amount)) {
+    showToast("Enter a valid ice amount");
+    return null;
+  }
+  if (!outlet || outlet === "ALL" || (isEditing && currentRetailBill.outlet_id !== outlet)) {
+    showToast("Select the correct billing outlet first");
+    return null;
+  }
+  if (isEditing && typeof isOwner === "function" && !isOwner()) {
+    showToast("Only owner can edit previous bills");
+    return null;
+  }
+  draft.outlet_id = outlet;
+  let pending;
+  if (!isEditing) {
+    try {
       billRequest = draftRequest(billRequest, draft);
       draft.request_id = billRequest.id;
-      draft.outlet_id = outlet;
-    }
-    if (isEditing && typeof isOwner === "function" && !isOwner()) {
-      showToast("Only owner can edit previous bills");
+      pending = queueRetailBillForSync(draft);
+    } catch {
+      showToast("Not sent. Cannot store a recovery copy. Keep this form open and check device storage.");
       return null;
     }
-    const url = isEditing ? `/retail-bills/${currentRetailBill.id}` : "/retail-bills";
-    const method = isEditing ? "PUT" : "POST";
-    const data = await apiCall(url, method, JSON.stringify({
-      request_id: draft.request_id,
-      date: draft.date,
-      bill_number: draft.bill_number,
-      cashier_name: draft.cashier_name,
-      customer_name: draft.customer_name,
-      customer_phone: draft.customer_phone,
-      customer_address: draft.customer_address,
-      payment_mode: draft.payment_mode,
-      settlement_type: draft.settlement_type,
-      paid_amount: draft.paid_amount,
-      ice_amount: draft.ice_amount,
-      notes: draft.notes,
-      items: draft.items
-    }), { "Content-Type": "application/json" });
-
-    if (data.error) {
+  }
+  const id = isEditing ? currentRetailBill.id : draft.request_id;
+  let data;
+  try {
+    data = await apiCall(isEditing ? '/retail-bills/' + id : '/retail-bills',
+      isEditing ? "PUT" : "POST", retailPayload(draft), {"Content-Type":"application/json"});
+  } catch (error) {
+    console.warn("Bill confirmation unavailable", error);
+  }
+  const activeForm = form === retailField(retailBillingMode, "date") && outlet === getSelectedOutletId();
+  if (!confirmedRetailBill(data, draft, id)) {
+    if (isEditing) {
+      showToast(data?.error || "Edit unconfirmed. Check bill history before retrying.");
+      return null;
+    }
+    if (data?.error && !data.conflict && !data.bill && !data.status) {
+      // A definitive rejection keeps the editable form; never replay it automatically.
+      removePendingCopy(pending);
       showToast(data.error);
       return null;
     }
-
-    submitted = true;
-    billRequest = null;
-    currentRetailBill = data.bill;
+    pending.last_error = data?.error || "Server confirmation missing. Retry using Sync Now.";
+    try { storePendingBill(pending); } catch { /* The original recovery copy remains. */ }
+    if (!activeForm) {
+      renderRetailOfflineBanner();
+      return null;
+    }
+    currentRetailBill = pending;
+    retailDraftDirty = false;
+    retailBillCompleted = true;
+    renderRetailOfflineBanner();
+    renderRetailBillHistory();
+    renderRetailPreview(pending);
+    showToast("Pending confirmation on this device. Use Sync Now. Do not re-enter the bill.");
+    return null;
+  }
+  billRequest = null;
+  try {
+    if (activeForm) currentRetailBill = data.bill;
+    if (pending) removePendingCopy(pending);
+    if (!activeForm) return null;
     retailDraftDirty = false;
     retailBillCompleted = true;
     renderRetailPreview(currentRetailBill);
-    showToast(`Retail bill ${currentRetailBill.bill_number} ${isEditing ? "updated" : "saved"}`);
-    if (typeof clearCachedResponsesByPrefix === "function") {
-      clearCachedResponsesByPrefix("/retail-bills");
-      clearCachedResponsesByPrefix("/party/profile?name=");
-    }
-    if (typeof clearOperationalCaches === "function") {
-      clearOperationalCaches();
-    }
+    renderRetailOfflineBanner();
+    showToast(`Retail bill ${currentRetailBill.bill_number} ${isEditing ? "updated" : "saved"} and verified`);
     rememberRetailBillInHistory(currentRetailBill);
-    if (retailBillingMode === "dressed") {
-      await loadDressedStock(true);
-    }
-    if (autoStartNext) {
-      startNextRetailBill();
-    }
-    return currentRetailBill;
-  } catch (e) {
-    console.error(e);
-    if (!submitted && !isEditing && draft.request_id && outlet && shouldQueueRetailOffline(e)) {
-      const offlineBill = queueRetailBillForSync(draft);
-      billRequest = null;
-      currentRetailBill = offlineBill;
-      retailDraftDirty = false;
-      retailBillCompleted = true;
-      renderRetailPreview(currentRetailBill);
-      renderRetailOfflineBanner();
-      if (typeof clearCachedResponsesByPrefix === "function") {
-        clearCachedResponsesByPrefix("/retail-bills");
-      }
-      if (typeof clearOperationalCaches === "function") {
-        clearOperationalCaches();
-      }
-      renderRetailBillHistory();
-      showToast(`Saved offline. Bill ${offlineBill.bill_number} will sync later.`);
-      return offlineBill;
-    }
-
-    showToast(submitted ? "Bill saved. Refresh to reload the view." : "Retail bill save failed");
-    return null;
+    if (retailBillingMode === "dressed") await loadDressedStock(true);
+    if (autoStartNext) startNextRetailBill();
+  } catch (error) {
+    console.error(error);
+    showToast("Bill verified. Refresh the billing page to reload the view.");
   }
+  return data.bill;
 }
 
 function populatePaymentReceiptForm(receipt) {
@@ -2153,6 +2172,7 @@ function startNextRetailBill() {
 }
 
 async function printCurrentRetailBill() {
+  if (currentRetailBill?.local_only) return showToast("Sync the pending bill first.");
   let bill = currentRetailBill;
 
   if (!bill || retailDraftDirty || !isCurrentRetailBillForActiveMode()) {
@@ -2279,6 +2299,7 @@ async function resolveRetailWhatsAppPhone(partyName, currentPhone) {
 }
 
 async function sendCurrentRetailBill() {
+  if (currentRetailBill?.local_only) return showToast("Sync the pending bill first.");
   const pendingWindow = window.open("about:blank", "_blank");
   let bill = currentRetailBill;
 
@@ -3055,13 +3076,27 @@ function syncRetailLineUi(row) {
   }
 }
 
+const pendingPrefix = RETAIL_PENDING_STORAGE_KEY + ".bill.";
+let pendingReadError = false;
+
 function allPendingRetailBills() {
+  const bills = new Map();
+  pendingReadError = false;
   try {
-    return JSON.parse(localStorage.getItem(RETAIL_PENDING_STORAGE_KEY) || "[]");
-  } catch (e) {
-    console.error("Failed to parse pending retail bills", e);
-    return [];
+    const legacy = JSON.parse(localStorage.getItem(RETAIL_PENDING_STORAGE_KEY) || "[]");
+    if (!Array.isArray(legacy)) throw Error("Invalid pending list");
+    for (const bill of legacy) bills.set(bill.id, bill);
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(pendingPrefix)) continue;
+      const bill = JSON.parse(localStorage.getItem(key));
+      if (!bill?.id || key !== pendingPrefix + bill.id) throw Error("Invalid pending bill");
+      bills.set(bill.id, bill);
+    }
+  } catch {
+    pendingReadError = true;
   }
+  return [...bills.values()];
 }
 
 function getPendingRetailBills() {
@@ -3069,33 +3104,57 @@ function getPendingRetailBills() {
   return allPendingRetailBills().filter(bill => outlet && bill.outlet_id === outlet);
 }
 
-function setPendingRetailBills(bills) {
-  localStorage.setItem(RETAIL_PENDING_STORAGE_KEY, JSON.stringify(bills));
+// Separate keys prevent another tab's save from being lost during sync.
+function storePendingBill(bill) {
+  const key = pendingPrefix + bill.id;
+  const value = JSON.stringify(bill);
+  localStorage.setItem(key, value);
+  if (localStorage.getItem(key) !== value) throw Error("Cannot verify local copy");
+}
+
+function removePendingCopy(bill) {
+  const legacy = JSON.parse(localStorage.getItem(RETAIL_PENDING_STORAGE_KEY) || "[]");
+  if (legacy.some(row => row.id === bill.id)) {
+    localStorage.setItem(RETAIL_PENDING_STORAGE_KEY,
+      JSON.stringify(legacy.filter(row => row.id !== bill.id)));
+  }
+  localStorage.removeItem(pendingPrefix + bill.id);
 }
 
 function queueRetailBillForSync(draft) {
-  const pendingBills = allPendingRetailBills();
-  const localId = `local-${draft.request_id}`;
-  const offlineBill = {
-    ...draft,
-    id: localId,
-    local_only: true,
-    sync_status: "Pending Sync",
-    payment_mode: draft.payment_mode || "Cash",
-    pending_since: new Date().toISOString(),
-    last_error: "No internet connection"
-  };
-
-  pendingBills.push(offlineBill);
-  setPendingRetailBills(pendingBills);
-  renderRetailOfflineBanner();
-  return offlineBill;
+  const local = {...draft, id:"local-" + draft.request_id, local_only:true,
+    sync_status:"Pending Sync", pending_since:new Date().toISOString()};
+  storePendingBill(local);
+  return local;
 }
 
-function shouldQueueRetailOffline(error) {
-  if (!navigator.onLine) return true;
-  const message = String(error?.message || error || "");
-  return message.includes("Network") || message.includes("fetch");
+function retailPayload(bill) {
+  const {request_id, date, bill_number, cashier_name, customer_name, customer_phone,
+    customer_address, payment_mode, settlement_type, paid_amount, ice_amount, notes, items} = bill;
+  return JSON.stringify({request_id, date, bill_number, cashier_name, customer_name,
+    customer_phone, customer_address, payment_mode, settlement_type, paid_amount, ice_amount, notes, items});
+}
+
+function confirmedRetailBill(response, draft, expectedId) {
+  const bill = response?.bill;
+  const same = (a,b) => typeof a === "number" && b != null && b !== "" &&
+    Math.abs(Number(a) - Number(b)) < 0.000001;
+  if (response?.error || !expectedId || response?.status !== "success" || response.verified !== true ||
+      bill?.id !== expectedId || !String(bill.bill_number || "").trim() || !draft.outlet_id ||
+      (!draft.request_id && bill.bill_number !== draft.bill_number) ||
+      bill.outlet_id !== draft.outlet_id || bill.date !== draft.date ||
+      (bill.customer_name || "") !== (draft.customer_name || "") ||
+      bill.payment_mode !== draft.payment_mode ||
+      !["total_amount","paid_amount","outstanding_amount","ice_amount"].every(k => same(bill[k],draft[k])) ||
+      !Array.isArray(bill.items) || !draft.items?.length || bill.items.length !== draft.items.length) return false;
+  return draft.items.every((item,i) => {
+    const row = bill.items[i];
+    const qty = item.nag ?? item.quantity ?? 0;
+    const weight = item.weight || (item.unit === "KGS" ? qty : 0);
+    return row && row.item_name === item.item_name && row.line_type === item.line_type &&
+      row.unit === item.unit && same(row.amount,item.amount) &&
+      same(row.quantity,qty) && same(row.weight,weight);
+  });
 }
 
 function computeNextRetailBillNumber(date, baseline = "1") {
@@ -3123,275 +3182,93 @@ function mergeRetailBillResults(serverBills, pendingBills) {
   });
 }
 
-function normalizeRetailBillFingerprintValue(value) {
-  return String(value || "").trim().toLowerCase();
-}
-
-function normalizeRetailBillNumberValue(value) {
-  return String(value || "").trim();
-}
-
-function normalizeRetailBillNumericValue(value, decimals = 2) {
-  return Number(value || 0).toFixed(decimals);
-}
-
-function normalizeRetailBillLineTypeValue(value) {
-  return String(value || "STANDARD").trim().toUpperCase();
-}
-
-function normalizeRetailBillItemNameValue(value) {
-  return normalizeRetailBillFingerprintValue(value).replace(/\s+/g, " ");
-}
-
-function retailBillLineSignature(item) {
-  return [
-    normalizeRetailBillLineTypeValue(item?.line_type),
-    normalizeRetailBillItemNameValue(item?.item_name),
-    normalizeRetailBillNumericValue(item?.quantity ?? item?.nag ?? 0, 3),
-    normalizeRetailBillFingerprintValue(item?.unit || ""),
-    normalizeRetailBillNumericValue(item?.weight || 0, 3),
-    normalizeRetailBillNumericValue(item?.rate || 0, 3),
-    normalizeRetailBillNumericValue(item?.amount || 0, 2)
-  ].join("|");
-}
-
-function retailBillItemsSignature(bill) {
-  const items = Array.isArray(bill?.items) ? [...bill.items] : [];
-  return items
-    .sort((a, b) => Number(a?.line_order || 0) - Number(b?.line_order || 0))
-    .map(retailBillLineSignature)
-    .join("||");
-}
-
-function retailBillSummarySignature(bill) {
-  return [
-    String(bill?.date || ""),
-    normalizeRetailBillNumberValue(bill?.bill_number),
-    normalizeRetailBillFingerprintValue(bill?.customer_name),
-    normalizeRetailBillFingerprintValue(bill?.customer_phone).replace(/\D/g, ""),
-    normalizeRetailBillMode(bill),
-    normalizeRetailBillNumericValue(bill?.total_amount || 0, 2),
-    normalizeRetailBillNumericValue(bill?.paid_amount || 0, 2),
-    normalizeRetailBillNumericValue(bill?.outstanding_amount || 0, 2),
-    normalizeRetailBillNumericValue(bill?.ice_amount || 0, 2),
-    normalizeRetailBillNumericValue(bill?.total_quantity ?? bill?.total_nag ?? 0, 3),
-    normalizeRetailBillNumericValue(bill?.total_weight || 0, 3),
-    String(Array.isArray(bill?.items) ? bill.items.length : 0)
-  ].join("|");
-}
-
-function retailBillFingerprintParts(bill) {
-  return {
-    date: String(bill?.date || ""),
-    billNumber: normalizeRetailBillNumberValue(bill?.bill_number),
-    customerName: normalizeRetailBillFingerprintValue(bill?.customer_name),
-    customerPhone: normalizeRetailBillFingerprintValue(bill?.customer_phone).replace(/\D/g, ""),
-    totalAmount: normalizeRetailBillNumericValue(bill?.total_amount || 0, 2),
-    paidAmount: normalizeRetailBillNumericValue(bill?.paid_amount || 0, 2),
-    outstandingAmount: normalizeRetailBillNumericValue(bill?.outstanding_amount || 0, 2),
-    totalNag: normalizeRetailBillNumericValue(bill?.total_quantity ?? bill?.total_nag ?? 0, 3),
-    totalWeight: normalizeRetailBillNumericValue(bill?.total_weight || 0, 3),
-    iceAmount: normalizeRetailBillNumericValue(bill?.ice_amount || 0, 2),
-    mode: normalizeRetailBillMode(bill),
-    itemSignature: retailBillItemsSignature(bill),
-    summarySignature: retailBillSummarySignature(bill)
-  };
-}
-
-function retailBillsMatchByFingerprint(localBill, remoteBill) {
-  const local = retailBillFingerprintParts(localBill);
-  const remote = retailBillFingerprintParts(remoteBill);
-
-  if (local.date !== remote.date || local.billNumber !== remote.billNumber) {
-    return false;
-  }
-
-  if (local.itemSignature && remote.itemSignature && local.itemSignature === remote.itemSignature) {
-    return local.summarySignature === remote.summarySignature
-      || (
-        local.totalAmount === remote.totalAmount
-        && local.paidAmount === remote.paidAmount
-        && local.outstandingAmount === remote.outstandingAmount
-        && local.mode === remote.mode
-      );
-  }
-
-  if (local.summarySignature === remote.summarySignature) {
-    return true;
-  }
-
-  const customerMatches = !!local.customerName && local.customerName === remote.customerName;
-  const phoneMatches = !!local.customerPhone && local.customerPhone === remote.customerPhone;
-  return (
-    local.totalAmount === remote.totalAmount
-    && local.paidAmount === remote.paidAmount
-    && local.outstandingAmount === remote.outstandingAmount
-    && local.totalNag === remote.totalNag
-    && local.totalWeight === remote.totalWeight
-    && local.iceAmount === remote.iceAmount
-    && local.mode === remote.mode
-    && (customerMatches || phoneMatches || (!local.customerName && !remote.customerName))
-  );
-}
-
-async function findMatchingRemoteRetailBill(pendingBill) {
-  if (!pendingBill?.date || !pendingBill?.bill_number) return null;
-  const params = new URLSearchParams({
-    date: String(pendingBill.date),
-    bill_number: String(pendingBill.bill_number),
-    limit: "5"
-  });
-  const response = await apiCall(`/retail-bills?${params.toString()}`, "GET", null, {}, { loader: false });
-  const results = Array.isArray(response?.results) ? response.results : [];
-  const candidates = results.filter(serverBill =>
-    String(serverBill?.date || "") === String(pendingBill.date || "")
-    && normalizeRetailBillNumberValue(serverBill?.bill_number) === normalizeRetailBillNumberValue(pendingBill?.bill_number)
-  );
-
-  if (!candidates.length) return null;
-
-  for (const candidate of candidates) {
-    const details = await apiCall(`/retail-bills/${candidate.id}`, "GET", null, {}, { loader: false });
-    if (!details?.error && retailBillsMatchByFingerprint(pendingBill, details)) {
-      return details;
-    }
-  }
-
-  return null;
+function pendingNotice(bills) {
+  if (pendingReadError) return "Pending storage unavailable or damaged. Do not clear browser data.";
+  const sum = key => bills.reduce((total,b) => total + Number(b[key] || 0), 0);
+  return bills.length + " pending on this device · Total ₹" + formatBillMoney(sum("total_amount")) +
+    " · Outstanding ₹" + formatBillMoney(sum("outstanding_amount")) +
+    ". Check before re-entering. Keep browser data until verified.";
 }
 
 function renderRetailOfflineBanner() {
+  if (typeof showPendingBilling === "function") showPendingBilling();
   const banner = document.getElementById("retailOfflineBanner");
   if (!banner) return;
-
-  const pendingCount = getPendingRetailBills().length;
-  const unassigned = allPendingRetailBills().filter(bill => !bill.outlet_id).length;
-  if (navigator.onLine && pendingCount === 0 && !unassigned) {
+  const bills = getPendingRetailBills();
+  const unassigned = allPendingRetailBills().filter(b => !b.outlet_id || (b.outlet_id === getSelectedOutletId() && !b.request_id)).length;
+  if (navigator.onLine && !bills.length && !unassigned && !pendingReadError) {
     banner.style.display = "none";
     banner.innerHTML = "";
     return;
   }
-
-  const statusText = navigator.onLine
-    ? `${pendingCount} retail bill${pendingCount === 1 ? "" : "s"} waiting to sync.`
-    : `Offline mode. ${pendingCount} retail bill${pendingCount === 1 ? "" : "s"} saved locally.`;
-
-  banner.className = `notice ${navigator.onLine ? "warning" : "info"}`;
+  banner.className = "notice warning";
   banner.style.display = "block";
   banner.innerHTML = `
-    <strong>${statusText}</strong>
-    ${unassigned ? `<button type="button" onclick="reviewUnassignedBills()">Review ${unassigned} older offline bill(s)</button>` : ""}
-    <div class="offline-banner-actions">
-      <button type="button" onclick="syncPendingRetailBills()">${navigator.onLine ? "Sync Now" : "Retry When Online"}</button>
-    </div>
-  `;
+    <strong>${navigator.onLine ? "" : "Offline · "}${escapeHtml(pendingNotice(bills))}</strong>
+    ${unassigned ? '<button type="button" onclick="reviewUnassignedBills()">Review unassigned bills</button>' : ""}
+    <button type="button" onclick="syncPendingRetailBills()">Sync Now</button>
+    ${bills.map(b => '<div>' + escapeHtml([b.date, "Draft " + b.bill_number, b.customer_name,
+      "₹" + formatBillMoney(b.total_amount), b.last_error].filter(Boolean).join(" · ")) + '</div>').join("")}`;
 }
 
 function reviewUnassignedBills() {
   const outlet = getSelectedOutletId();
   if (!outlet || outlet === "ALL") return showToast("Select one outlet first");
-  const bills = allPendingRetailBills();
-  for (const bill of bills) {
-    if (bill.outlet_id) continue;
+  for (const bill of allPendingRetailBills()) {
+    if (bill.outlet_id && (bill.outlet_id !== outlet || bill.request_id)) continue;
     const details = [bill.date, bill.bill_number, bill.customer_name, bill.total_amount].join(" / ");
-    if (window.confirm(`Assign ${details} to ${getSelectedOutletLabel()}? Check bill history first to avoid a duplicate.`)) {
-      bill.outlet_id = outlet;
-      bill.request_id = crypto.randomUUID();
+    if (window.confirm(`Assign ${details} to ${getSelectedOutletLabel()}? Check history first to avoid a duplicate.`)) {
+      storePendingBill({...bill, outlet_id:outlet, request_id:bill.request_id || crypto.randomUUID()});
     }
   }
-  setPendingRetailBills(bills);
   renderRetailOfflineBanner();
   renderRetailBillHistory();
 }
 
 let syncingBills = false;
 async function syncPendingRetailBills(silent = false) {
-  if (syncingBills) return;
+  if (syncingBills || savingBill) return;
   syncingBills = true;
   try {
-    await syncOutletBills(silent);
+    if (!navigator.onLine) return;
+    let synced = 0;
+    const pending = getPendingRetailBills();
+    for (const bill of pending) {
+      if (bill.outlet_id !== getSelectedOutletId() || !bill.request_id) continue;
+      try {
+        const result = await apiCall("/retail-bills", "POST", retailPayload(bill),
+          {"Content-Type":"application/json"}, {loader:false});
+        if (!confirmedRetailBill(result, bill, bill.request_id)) {
+          storePendingBill({...bill, last_error:result?.error || "No matching server confirmation"});
+          continue;
+        }
+        removePendingCopy(bill);
+        synced++;
+        if (currentRetailBill?.id === bill.id && !retailDraftDirty && bill.outlet_id === getSelectedOutletId()) {
+          populateRetailFormFromBill(result.bill);
+        }
+      } catch (error) {
+        console.warn("Bill still pending", error);
+      }
+    }
+    if (synced && document.getElementById("retailBillsBody")) {
+      await loadRetailBills(true);
+      if (!currentRetailBill) await refreshRetailBillNumber();
+      await loadDressedStock(true);
+    }
+    if (!silent) showToast(`${synced} verified. ${getPendingRetailBills().length} pending.`);
   } finally {
     syncingBills = false;
-  }
-}
-
-async function syncOutletBills(silent) {
-  if (!navigator.onLine) {
     renderRetailOfflineBanner();
-    return;
-  }
-
-  const pendingBills = getPendingRetailBills();
-  if (!pendingBills.length) {
-    renderRetailOfflineBanner();
-    return;
-  }
-
-  const remaining = [];
-  let syncedCount = 0;
-
-  for (const bill of pendingBills) {
-    if (bill.outlet_id !== getSelectedOutletId()) { remaining.push(bill); continue; }
-    try {
-      const response = await apiCall("/retail-bills", "POST", JSON.stringify({
-        request_id: bill.request_id,
-        date: bill.date,
-        bill_number: bill.bill_number,
-        cashier_name: bill.cashier_name,
-        customer_name: bill.customer_name,
-        customer_phone: bill.customer_phone,
-        customer_address: bill.customer_address,
-        payment_mode: bill.payment_mode,
-        settlement_type: bill.settlement_type,
-        paid_amount: bill.paid_amount,
-        ice_amount: bill.ice_amount,
-        notes: bill.notes,
-        items: bill.items
-      }), { "Content-Type": "application/json" }, { loader: false });
-
-      if (response?.error) {
-        if (String(response.error || "").toLowerCase().includes("already exists")) {
-          const existingBill = await findMatchingRemoteRetailBill(bill);
-          if (existingBill) {
-            syncedCount += 1;
-            continue;
-          }
-        }
-        remaining.push({ ...bill, last_error: response.error });
-        continue;
-      }
-
-      if (currentRetailBill?.id === bill.id) {
-        currentRetailBill = response.bill;
-        populateRetailFormFromBill(response.bill);
-      }
-      if (typeof clearCachedResponsesByPrefix === "function") {
-        clearCachedResponsesByPrefix("/retail-bills");
-      }
-      syncedCount += 1;
-    } catch (e) {
-      remaining.push({ ...bill, last_error: String(e?.message || e || "Sync failed") });
-    }
-  }
-
-  const attempted = new Set(pendingBills.map(bill => bill.id));
-  const latest = allPendingRetailBills();
-  const failed = new Map(remaining.map(bill => [bill.id, bill]));
-  setPendingRetailBills(latest.filter(bill => !attempted.has(bill.id) || failed.has(bill.id))
-    .map(bill => failed.get(bill.id) || bill));
-  renderRetailOfflineBanner();
-  await loadRetailBills(true);
-  await refreshRetailBillNumber();
-  await loadDressedStock(true);
-
-  if (!silent && syncedCount > 0) {
-    showToast(`${syncedCount} offline retail bill${syncedCount === 1 ? "" : "s"} synced`);
   }
 }
 
 function attachRetailConnectivityListeners() {
   if (retailConnectivityListenersAttached) return;
 
+  window.addEventListener("storage", event => {
+    if (event.key?.startsWith(RETAIL_PENDING_STORAGE_KEY)) renderRetailOfflineBanner();
+  });
   window.addEventListener("online", () => {
     renderRetailOfflineBanner();
     syncPendingRetailBills();

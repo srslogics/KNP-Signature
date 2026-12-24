@@ -4028,7 +4028,7 @@ def get_ledger_by_name(
     db: Session = Depends(get_db),
     scope=Depends(get_outlet_scope)
 ):
-    if not name or len(name.strip()) < 2:
+    if not name or not normalize_party_name(name):
         return {"error": "Invalid party name"}
 
     normalized = normalize_party_name(name)
@@ -4040,6 +4040,8 @@ def get_ledger_by_name(
 
     if alias:
         party_ids = [alias.party_id]
+    elif len(normalized) < 2:
+        return {"error": "Party not found"}
     else:
         # --- Step 2: Fuzzy match (limited results) ---
         aliases = db.query(models.PartyAlias).filter(
@@ -5319,6 +5321,32 @@ def update_payment_receipt(receipt_id: UUID, payload: dict = Body(...), db: Sess
     return {"receipt": serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))}
 
 
+@app.get("/retail-reconciliation")
+def retail_reconciliation(date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
+    from app.billing_checks import daily_reconciliation
+    day = parse_input_date(date)
+    if not day:
+        return {"error": "Invalid date"}
+    outlets = scope["outlets"] if scope["mode"] == "all" else [scope["selected"]]
+    return daily_reconciliation(db, {o.id: o.name for o in outlets}, day)
+
+
+def commit_verified_retail_bill(db, bill, action):
+    from app.billing_checks import verify_bill
+    try:
+        items, issues = verify_bill(db, bill)
+        if issues:
+            db.rollback()
+            return {"error": "Bill not saved. " + "; ".join(issues)}
+        data = serialize_retail_bill(bill, items)
+        data["party_balance"] = retail_party_balance_after(db, bill.party_id, bill.outlet_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"status": "success", "verified": True, "message": f"Retail bill {action}", "bill": data}
+
+
 @app.get("/retail-bills/{bill_id}")
 def get_retail_bill(bill_id: UUID, db: Session = Depends(get_db), current_outlet: models.Outlet = Depends(get_current_outlet)):
     bill = db.query(models.RetailBill).filter(
@@ -5379,24 +5407,12 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
         return {"error": "Add at least one valid retail item"}
 
     request_id = document_request_id(payload, db)
-    if payload.get("request_id") and db.get(models.RetailBill, request_id):
-        saved = get_retail_bill(request_id, db, current_outlet)
-        if "error" in saved:
-            return {"error": "Document request belongs to another outlet"}
-        return {"status": "success", "bill": saved}
-
-    bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
-
     customer_name = str(payload.get("customer_name") or "").strip()
     customer_phone = str(payload.get("customer_phone") or "").strip()
     customer_address = str(payload.get("customer_address") or "").strip()
     cashier_name = str(payload.get("cashier_name") or "admin").strip()
     notes = str(payload.get("notes") or "").strip()
     ice_amount = parse_decimal(payload.get("ice_amount"))
-
-    party_id = None
-    if customer_name:
-        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address)
 
     normalized_items = []
     total_quantity = Decimal("0")
@@ -5473,6 +5489,35 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
     payment_mode = settlement["payment_mode"]
     paid_amount = settlement["paid_amount"]
     outstanding_amount = total_amount - paid_amount
+
+    existing = (db.query(models.RetailBill).filter_by(id=request_id).with_for_update().first()
+                if payload.get("request_id") else None)
+    if existing:
+        if existing.outlet_id != current_outlet.id:
+            return {"error": "Document request belongs to another outlet"}
+        from app.billing_checks import verify_bill
+        items, issues = verify_bill(db, existing)
+        fields = ("line_order", "item_name", "line_type", "quantity", "unit", "weight", "rate", "amount")
+        same_items = len(items) == len(normalized_items) and all(
+            all(getattr(item, key) == row[key] for key in fields)
+            and (item.source_item_type or "") == (row["source_item_type"] or "")
+            for item, row in zip(items, normalized_items)
+        )
+        if (issues or not same_items or
+                (existing.date, existing.customer_name or "", existing.customer_phone or "",
+                 existing.customer_address or "", existing.payment_mode, existing.paid_amount,
+                 existing.ice_amount, existing.total_amount, existing.notes or "") !=
+                (target_date, customer_name, customer_phone, customer_address, payment_mode,
+                 paid_amount, ice_amount, total_amount, notes)):
+            return {"error": "Existing bill differs or failed reconciliation. Review bill history before retrying.",
+                    "conflict": True}
+        return {"status": "success", "verified": True,
+                "bill": get_retail_bill(request_id, db, current_outlet)}
+
+    bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
+    party_id = None
+    if customer_name:
+        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address)
 
     transaction_party_id = party_id if party_id else None
 
@@ -5563,21 +5608,7 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
         ))
 
     recompute_dressed_stock_remaining(db, target_date, current_outlet.id)
-    db.commit()
-    db.refresh(bill)
-
-    saved_items = db.query(models.RetailBillItem).filter(
-        models.RetailBillItem.bill_id == bill.id
-    ).order_by(models.RetailBillItem.line_order.asc()).all()
-
-    bill_data = serialize_retail_bill(bill, saved_items)
-    bill_data["party_balance"] = retail_party_balance_after(db, bill.party_id, current_outlet.id)
-
-    return {
-        "status": "success",
-        "message": "Retail bill created",
-        "bill": bill_data
-    }
+    return commit_verified_retail_bill(db, bill, "created")
 
 
 @app.put("/retail-bills/{bill_id}")
@@ -5585,7 +5616,7 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     bill = db.query(models.RetailBill).filter(
         models.RetailBill.id == bill_id,
         models.RetailBill.outlet_id == current_outlet.id
-    ).first()
+    ).with_for_update().first()
     if not bill:
         return {"error": "Retail bill not found"}
 
@@ -5728,6 +5759,7 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     ).delete(synchronize_session=False)
 
     db.query(models.Transaction).filter(
+        models.Transaction.outlet_id == current_outlet.id,
         or_(
             models.Transaction.source_ref.like(f"retail-bill:{bill.id}:%"),
             models.Transaction.source_ref == f"retail-payment:{bill.id}"
@@ -5802,25 +5834,7 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     if previous_date != target_date:
         recompute_dressed_stock_remaining(db, target_date, current_outlet.id)
 
-    try:
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        return {"error": "Updating retail bill failed", "details": str(e)}
-
-    db.refresh(bill)
-    saved_items = db.query(models.RetailBillItem).filter(
-        models.RetailBillItem.bill_id == bill.id
-    ).order_by(models.RetailBillItem.line_order.asc()).all()
-
-    bill_data = serialize_retail_bill(bill, saved_items)
-    bill_data["party_balance"] = retail_party_balance_after(db, bill.party_id, current_outlet.id)
-
-    return {
-        "status": "success",
-        "message": "Retail bill updated",
-        "bill": bill_data
-    }
+    return commit_verified_retail_bill(db, bill, "updated")
 
 
 @app.get("/daily-sheet")

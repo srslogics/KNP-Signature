@@ -13,6 +13,8 @@ async function loadDashboard() {
   if (!date) return showToast("Select date");
 
   try {
+    showPendingBilling();
+    loadDailyBillCheck(date, requestToken);
     const data = await apiCall(`/dashboard?date=${date}`);
     if (!isActivePage("dashboard") || requestToken !== dashboardRequestToken) return;
     if (data.error) {
@@ -286,3 +288,50 @@ function renderCharts(trend) {
     cell.innerText = value ?? "";
     row.appendChild(cell);
   }
+
+function showPendingBilling() {
+  const box = document.getElementById("pendingBilling");
+  if (!box) return;
+  const outlet = getSelectedOutletId();
+  const all = allPendingRetailBills();
+  const pending = all.filter(b => outlet === "ALL" || b.outlet_id === outlet);
+  const unassigned = all.filter(b => !b.outlet_id).length;
+  box.hidden = !pending.length && !unassigned && !pendingReadError;
+  box.querySelector("span").textContent = pendingNotice(pending) +
+    (unassigned ? " Unassigned bills: " + unassigned : "");
+}
+
+async function loadDailyBillCheck(date, token) {
+  const panel = document.getElementById("dailyBillCheck");
+  if (!panel) return;
+  const status = panel.querySelector("summary");
+  const details = panel.querySelector("div");
+  status.textContent = "Checking retail bills…";
+  details.replaceChildren();
+  try {
+    const data = await apiCall("/retail-reconciliation?date=" + encodeURIComponent(date));
+    if (token !== dashboardRequestToken) return;
+    if (!Array.isArray(data?.issues) || data.date !== date) throw Error("Report unavailable");
+    const count = data.issues.length;
+    status.textContent = "Daily retail reconciliation · " + data.count + " bills · " +
+      (count ? count + " exceptions" : "No discrepancies");
+    panel.open = count > 0;
+    const totals = document.createElement("p");
+    totals.textContent = [
+      ["Billed", data.billed], ["Ledger sales", data.sales],
+      ["Paid on bills", data.received], ["Outstanding at billing", data.outstanding]
+    ].map(([label, amount]) => label + " ₹" + formatBillMoney(amount)).join(" · ");
+    details.appendChild(totals);
+    for (const issue of data.issues) {
+      const row = document.createElement("p");
+      row.className = "notice warning";
+      row.textContent = [issue.outlet, "Bill " + (issue.number || "unknown"),
+        "₹" + formatBillMoney(issue.amount), issue.reason].join(" · ");
+      details.appendChild(row);
+    }
+  } catch {
+    if (token === dashboardRequestToken) status.textContent = "Retail reconciliation unavailable. Refresh to retry.";
+  }
+}
+
+window.addEventListener("storage", showPendingBilling);

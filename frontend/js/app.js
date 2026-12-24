@@ -751,6 +751,15 @@ function loadPage(page) {
             </div>
           </div>
 
+          <div id="pendingBilling" class="notice warning" role="alert" hidden>
+            <span></span>
+            <button type="button" onclick="loadPage('retail')">Review pending bills</button>
+          </div>
+          <details id="dailyBillCheck" class="card">
+            <summary>Daily retail reconciliation</summary>
+            <div></div>
+          </details>
+
           <div class="quick-actions" aria-label="Quick actions">
             <button type="button" onclick="loadPage('retail')"><i data-lucide="receipt-text"></i><span>New bill</span></button>
             <button type="button" onclick="loadPage('upload')"><i data-lucide="list-plus"></i><span>Daily entries</span></button>
