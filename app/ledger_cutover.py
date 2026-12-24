@@ -16,22 +16,19 @@ SETTLED = "SETTLED"
 # Only AMAR's direction was explicitly confirmed. An unresolved classification
 # is not evidence of settlement; keep those parties on their existing ledger.
 PARTY_ALLOCATION_OVERRIDES = {"amar": RECEIVABLE}
+# Exclude parties resolved by the verified December reset. Their typed
+# openings now supply the account direction without a historical override.
 PENDING_PARTY_IDS = frozenset(UUID(value) for value in (
     "cd85e074-e271-4f83-82e9-3569ff198f12",
     "e63a9810-7f98-4fc2-8979-c9a274a5d633",
     "9ae406ee-af83-4dbc-ad9e-9a78889ff339",
-    "b0f66ec8-e533-44c3-ad79-4538b1002ae6",
     "e0731d52-8e7c-49f3-b40a-55fd0f516b38",
     "0afddca2-fb1a-4a83-b104-a5b176e2e4d1",
-    "80703bff-02ac-4e79-9346-e5f86e401cc9",
     "e5a2b15d-1048-4495-96d5-02186614aec5",
     "768f3653-1e50-4cc8-8be4-4d61a04c09f3",
     "6d142b61-aaa5-4183-bd75-8cab346c2694",
     "0877b172-846f-422d-889d-d564295504b0",
-    "cedb98f6-2ec3-4fa0-bb38-10f4eabed3b8",
-    "009d6563-df93-4c00-8a28-0257f512718d",
     "13919713-46f3-4f3a-b81b-af900954da6f",
-    "ec26c0ca-773b-4072-b001-b44c5ff92111",
 ))
 
 

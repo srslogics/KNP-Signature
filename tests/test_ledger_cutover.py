@@ -1,5 +1,6 @@
 from decimal import Decimal
 from datetime import date
+from uuid import UUID
 
 import pytest
 
@@ -120,3 +121,29 @@ def test_balance_sheet_does_not_double_count_carried_opening(db, endpoints, pend
     assert result['totals']['old_balance'] == 500
     assert result['totals']['purchases'] == 100
     assert result['totals']['balance'] == 600
+
+
+def test_resolved_openings_carry_into_next_day_dashboard(db, endpoints):
+    outlet = models.Outlet(name='Main', code='MAIN')
+    db.add(outlet)
+    db.flush()
+    scope = {'mode': 'single', 'selected': outlet}
+    resolved = [
+        (UUID('b0f66ec8-e533-44c3-ad79-4538b1002ae6'), 10924),
+        (UUID('80703bff-02ac-4e79-9346-e5f86e401cc9'), 7741),
+        (UUID('cedb98f6-2ec3-4fa0-bb38-10f4eabed3b8'), 3954),
+        (UUID('009d6563-df93-4c00-8a28-0257f512718d'), 152794),
+        (UUID('ec26c0ca-773b-4072-b001-b44c5ff92111'), 1970),
+    ]
+    for party_id, amount in resolved:
+        db.add(models.Party(id=party_id, name=str(party_id), type='BOTH'))
+        db.flush()
+        db.add(models.Transaction(outlet_id=outlet.id, party_id=party_id,
+            date=date(2026, 12, 24), type='OPENING', category=RECEIVABLE,
+            amount=Decimal(amount)))
+    db.commit()
+    dashboard = endpoints['get_dashboard']('2026-12-25', db, scope)
+    assert dashboard['receivable'] == sum(amount for _, amount in resolved)
+    assert dashboard['unclassified_party_count'] == 0
+    assert dashboard['payable'] == dashboard['sales'] == 0
+    assert dashboard['total_outstanding'] == dashboard['receivable']
