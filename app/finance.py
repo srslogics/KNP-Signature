@@ -22,6 +22,8 @@ def field_value(record, key, default=None):
 
 
 def decimal_value(value) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
     if value in (None, ""):
         return Decimal("0")
     try:
@@ -165,14 +167,15 @@ def build_legacy_ledger(events, opening_balance=0):
     return balance, rows
 
 
-def summarize_transactions(transactions, retail_bills=None):
+def summarize_transactions(transactions, retail_bills=None, *, indexed=False):
     """Return financial events without rewriting the source transactions.
 
     Retail line transactions are collapsed into one sale. The matching bill is
     the authority for total and paid amounts, while an orphaned payment remains
     visible instead of being silently discarded.
     """
-    bills = {str(key): value for key, value in (retail_bills or {}).items()}
+    # Batch reports pass a shared string-keyed index, never copy it per party.
+    bills = retail_bills if indexed else {str(key): value for key, value in (retail_bills or {}).items()}
     groups = {}
     events = []
 
@@ -257,7 +260,7 @@ def normalize_balances(value=None):
     }
 
 
-def build_account_ledger(rows, opening_balances=None):
+def build_account_ledger(rows, opening_balances=None, *, balances_only=False):
     balances = normalize_balances(opening_balances)
     ledger = []
 
@@ -274,6 +277,8 @@ def build_account_ledger(rows, opening_balances=None):
         balances[balance_key] += posting["movement"]
         balances["net"] = balances["receivable"] - balances["payable"]
 
+        if balances_only:
+            continue
         ledger.append({
             **source,
             "account": posting["account"],

@@ -13,9 +13,10 @@ async function loadDashboard() {
   if (!date) return showToast("Select date");
 
   try {
+    window.loadCharts();
     showPendingBilling();
     loadDailyBillCheck(date, requestToken);
-    const data = await apiCall(`/dashboard?date=${date}`);
+    const data = await apiCall(`/dashboard?date=${date}&include_charts=true`);
     if (!isActivePage("dashboard") || requestToken !== dashboardRequestToken) return;
     if (data.error) {
       showToast(data.error);
@@ -51,37 +52,24 @@ async function loadDashboard() {
           : "No item rows processed")
     );
 
-    // --- Date range (last 7 days)
-    const today = parseDateInput(date);
-    const start = new Date(today);
-    start.setDate(start.getDate() - 6);
-
-    const startStr = formatDateInput(start);
-
-    drawCanvasMessage("trendChart", "Loading...");
-    drawCanvasMessage("profitChart", "Loading...");
-    drawCanvasMessage("leakageChart", "Loading...");
-
-    const trendUrl = `/analytics/trend?start_date=${startStr}&end_date=${date}`;
-    const inventoryUrl = `/inventory/by-item?date=${date}`;
-
-    const cachedTrend = getCachedResponse(trendUrl);
-    const cachedInventory = getCachedResponse(inventoryUrl);
-    if (cachedTrend) {
-      renderCharts(cachedTrend);
-      generateInsights(data, cachedTrend);
+    // Use the same stock snapshot as the headline figures. Keep compatibility
+    // with a backend that has not yet rolled out the combined response.
+    let { trend, inventory } = data;
+    if (!Array.isArray(trend) || !Array.isArray(inventory)) {
+      const start = parseDateInput(date);
+      start.setDate(start.getDate() - 6);
+      const [series, stock] = await Promise.all([
+        optionalApiCall(`/analytics/trend?start_date=${formatDateInput(start)}&end_date=${date}`, []),
+        optionalApiCall(`/inventory/by-item?date=${date}`, { inventory: [] })
+      ]);
+      trend = series;
+      inventory = stock.inventory;
     }
-    if (cachedInventory) renderInventory(cachedInventory.inventory || []);
-
-    optionalApiCall(trendUrl, [], "GET", null, { loader: false, cache: true }).then(trend => {
-      if (!isActivePage("dashboard") || requestToken !== dashboardRequestToken) return;
-      renderCharts(trend);
-      generateInsights(data, trend);
-    });
-    optionalApiCall(inventoryUrl, { inventory: [] }, "GET", null, { loader: false, cache: true }).then(inventory => {
-      if (!isActivePage("dashboard") || requestToken !== dashboardRequestToken) return;
-      renderInventory(inventory.inventory || []);
-    });
+    if (!isActivePage("dashboard") || requestToken !== dashboardRequestToken) return;
+    renderInventory(inventory || []);
+    generateInsights(data, trend);
+    await window.loadCharts();
+    if (isActivePage("dashboard") && requestToken === dashboardRequestToken) renderCharts(trend);
 
   } catch (e) {
     console.error(e);

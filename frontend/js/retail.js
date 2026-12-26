@@ -277,8 +277,7 @@ async function initRetailPage() {
   regularDate.value = formatDateInput(new Date());
   regularDate.addEventListener("change", async () => {
     resetRetailBillHistoryState();
-    await refreshRetailBillNumber();
-    await loadRetailBills(true);
+    await Promise.all([refreshRetailBillNumber(), loadRetailBills(true)]);
     if (retailBillingMode === "dressed") {
       await ensureDressedStockLoaded();
     }
@@ -356,9 +355,7 @@ async function initRetailPage() {
   attachRetailConnectivityListeners();
   addRegularRetailRow();
   addDressedRetailRow();
-  await ensureRetailShortcutsLoaded();
-  renderRetailShortcuts();
-  renderShortcutManagerList();
+  const shortcuts = ensureRetailShortcutsLoaded();
   renderRetailOfflineBanner();
   syncRetailSettlementUi();
   setRetailBillingMode("regular", { loadHistory: false });
@@ -366,9 +363,12 @@ async function initRetailPage() {
   scheduleRetailPreviewRender();
   loadRetailBills();
   setTimeout(() => ensureRetailPartyDirectoryLoaded(), 120);
-  setTimeout(() => ensureDressedStockLoaded(), 180);
   setTimeout(() => syncPendingRetailBills(true), 320);
   retailPageBootstrapped = true;
+  await shortcuts;
+  if (retailField("regular", "date") !== regularDate) return;
+  renderRetailShortcuts();
+  renderShortcutManagerList();
 }
 
 async function initRetailSetupPage() {
@@ -2755,6 +2755,7 @@ function getThermalReceiptShareStyles() {
 
 async function renderReceiptMarkupToPngFile(markup, filenameBase) {
   const styles = getThermalReceiptShareStyles();
+  await window.loadCapture();
   if (window.html2canvas) {
     const host = document.createElement("div");
     host.style.position = "fixed";

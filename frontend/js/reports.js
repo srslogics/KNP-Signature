@@ -343,6 +343,7 @@ async function shareReportImage() {
     if (report.rows.length > 120) {
       throw new Error("Select a shorter date range (maximum 120 rows) for a readable WhatsApp image");
     }
+    await window.loadCapture();
     if (!window.html2canvas) throw new Error("Image capture is unavailable");
 
     const periodLine = getReportImagePeriodLine(request);

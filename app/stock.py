@@ -63,7 +63,10 @@ class StockHistory:
     """
 
     def __init__(self, db, outlet_id, end):
-        self.actual_rows = db.query(models.DailyItemStock).filter(
+        counts = models.DailyItemStock
+        self.actual_rows = db.query(
+            counts.id, counts.date, counts.item_type, counts.actual_closing_weight, counts.actual_closing_quantity
+        ).filter(
             models.DailyItemStock.outlet_id == outlet_id,
             models.DailyItemStock.date <= end,
         ).all()
@@ -81,7 +84,10 @@ class StockHistory:
             models.Transaction.type.in_(["PURCHASE", "SALE", "MORTALITY"]),
         ).group_by(models.Transaction.date, models.Transaction.type, models.Transaction.item_type,
                    models.Transaction.category).order_by(models.Transaction.date).all()
-        self.cuts = db.query(models.DressedStockEntry).filter(
+        cuts = models.DressedStockEntry
+        self.cuts = db.query(
+            cuts.date, cuts.item_name, cuts.live_weight, cuts.live_quantity, cuts.dressed_weight
+        ).filter(
             models.DressedStockEntry.outlet_id == outlet_id,
             models.DressedStockEntry.date <= end,
         ).order_by(models.DressedStockEntry.date, models.DressedStockEntry.created_at, models.DressedStockEntry.id).all()

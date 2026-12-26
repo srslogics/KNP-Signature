@@ -231,8 +231,9 @@ async function bootAuth() {
   updateAuthUi();
 
   try {
-    const setup = await optionalApiCall("/auth/setup-status", { has_users: true }, "GET", null, { cache: false });
     const token = localStorage.getItem("STOCKPILOT_AUTH_TOKEN");
+    const setup = token ? { has_users: true } :
+      await optionalApiCall("/auth/setup-status", { has_users: true }, "GET", null, { cache: false });
 
     if (!setup.has_users) {
       authNeedsSetup = true;
@@ -500,6 +501,16 @@ function closeSidebarMenu() {
 
 function setDailyEntryWorkspace(mode) {
     const selectedMode = mode || "purchases";
+    const processDate = document.getElementById("processDate");
+    if (selectedMode === "stock" && processDate && !processDate.dataset.loaded) {
+      processDate.dataset.loaded = "true";
+      loadTrackedActualStockRows();
+    }
+    const directory = document.getElementById("directoryPartyName");
+    if (selectedMode === "setup" && directory && !directory.dataset.initialized) {
+      directory.dataset.initialized = "true";
+      initPartyDirectory();
+    }
     document.querySelectorAll("[data-entry-tab]").forEach(button => {
       const active = button.dataset.entryTab === selectedMode;
       button.classList.toggle("active", active);
@@ -704,7 +715,7 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         const uploadWorkingDate = document.getElementById("uploadWorkingDate");
         const processDate = document.getElementById("processDate");
         if (uploadWorkingDate) uploadWorkingDate.value = formatDateInput(new Date());
@@ -713,7 +724,7 @@ function loadPage(page) {
           uploadWorkingDate.addEventListener("change", () => {
             if (!processDate.disabled && !processDate.dataset.touched && processDate.value !== uploadWorkingDate.value) {
               processDate.value = uploadWorkingDate.value;
-              loadTrackedActualStockRows();
+              if (processDate.dataset.loaded) loadTrackedActualStockRows();
             }
           });
           processDate.addEventListener("change", () => {
@@ -724,12 +735,9 @@ function loadPage(page) {
         if (typeof initManualEntryRows === "function") {
           initManualEntryRows();
         }
-        if (typeof initPartyDirectory === "function") {
-          initPartyDirectory();
-        }
         setDailyEntryWorkspace("purchases");
         refreshIcons();
-      }, 100);
+      }
     }
 
     // --- Dashboard Page
@@ -881,11 +889,11 @@ function loadPage(page) {
       `;
 
       // ✅ Auto load dashboard
-      setTimeout(() => {
+      {
         const today = formatDateInput(new Date());
         document.getElementById("dashboardDate").value = today;
         loadDashboard();
-      }, 100);
+      }
     }
 
     // --- Access Control Page
@@ -957,12 +965,12 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         loadOutletAdminData();
         loadUserAccessList();
         syncUserOutletPicker();
         document.getElementById("newUserRole")?.addEventListener("change", syncUserOutletPicker);
-      }, 100);
+      }
     }
 
     // --- Ledger Page
@@ -1007,6 +1015,14 @@ function loadPage(page) {
 
           <div class="grid ledger-metrics" id="partySummary"></div>
 
+          <div id="ledgerPager" hidden>
+            <div class="report-actions">
+              <button type="button" id="ledgerOlder">Older</button>
+              <span id="ledgerRange" aria-live="polite"></span>
+              <button type="button" id="ledgerNewer">Newer</button>
+              <button type="button" id="ledgerAll">Show all</button>
+            </div>
+          </div>
           <div class="card table-card ledger-table-card">
             <table class="ledger-table">
               <thead id="ledgerHead">
@@ -1251,9 +1267,9 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         if (typeof initRetailPage === "function") initRetailPage();
-      }, 100);
+      }
     }
 
     // --- Billing Setup Page
@@ -1355,9 +1371,9 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         if (typeof initRetailSetupPage === "function") initRetailSetupPage();
-      }, 100);
+      }
     }
 
     // --- Daily Sheet Page
@@ -1399,10 +1415,10 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         document.getElementById("dailySheetDate").value = formatDateInput(new Date());
         loadDailySheet();
-      }, 100);
+      }
     }
 
     // --- Analytics Page
@@ -1522,7 +1538,7 @@ function loadPage(page) {
       `;
 
       // ✅ Auto load analytics
-      setTimeout(() => {
+      {
         const today = new Date();
         const past = new Date();
         past.setDate(today.getDate() - 6);
@@ -1531,7 +1547,7 @@ function loadPage(page) {
         document.getElementById("endDate").value = formatDateInput(today);
 
         loadAnalytics();
-      }, 100);
+      }
     }
 
     // --- Reports Page
@@ -1580,7 +1596,7 @@ function loadPage(page) {
         </div>
       `;
 
-      setTimeout(() => {
+      {
         const today = new Date();
         const past = new Date();
         past.setDate(today.getDate() - 6);
@@ -1588,18 +1604,18 @@ function loadPage(page) {
         document.getElementById("reportEndDate").value = formatDateInput(today);
         document.getElementById("reportDate").value = formatDateInput(today);
         toggleReportFields();
-      }, 100);
+      }
     }
 
     refreshIcons();
   }
 
   // --- Initial load
-  window.onload = () => {
+  document.addEventListener("DOMContentLoaded", () => {
     const today = new Date().toLocaleDateString();
     document.getElementById("todayDate").innerText = today;
     bootAuth();
-  };
+  }, { once: true });
 
   function formatDateInput(date) {
     const year = date.getFullYear();

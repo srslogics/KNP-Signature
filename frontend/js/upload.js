@@ -269,7 +269,6 @@ function initManualEntryRows() {
   if (document.getElementById("openingBalanceEntryRows")?.children.length === 0) addOpeningBalanceEntryRow();
   if (document.getElementById("openingStockEntryRows")?.children.length === 0) addOpeningStockEntryRow();
   upgradeManualWhatsappActions();
-  loadTrackedActualStockRows();
 }
 
 function upgradeManualWhatsappActions() {

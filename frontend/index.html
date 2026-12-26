@@ -18,15 +18,32 @@
   <!-- Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 
   <!-- Styles -->
 <link rel="stylesheet" href="css/style.css?v=20261225-3">
 
-  <!-- Charts & icons -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
-  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Only fetch chart and image-export code when a screen needs it. -->
+  <script>
+    function lazyLibrary(src) {
+      let pending;
+      return () => {
+        if (!pending) {
+          pending = new Promise(resolve => {
+            const script = document.createElement("script");
+            script.src = src;
+            script.onload = () => resolve(true);
+            script.onerror = () => { pending = null; resolve(false); };
+            document.head.appendChild(script);
+          });
+        }
+        return pending;
+      };
+    }
+    window.loadCharts = lazyLibrary("https://cdn.jsdelivr.net/npm/chart.js");
+    window.loadCapture = lazyLibrary("https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js");
+  </script>
+  <script async src="https://unpkg.com/lucide@latest" onload="if (window.refreshIcons) refreshIcons()"></script>
 </head>
 
 <body>
@@ -111,19 +128,19 @@
 </div>
 
 <!-- Scripts (order matters) -->
-<script src="js/api.js?v=20261221-1"></script>
-<script src="js/app.js?v=20261225-3"></script>
-<script src="js/upload.js?v=20261225-3"></script>
-<script src="js/dashboard.js?v=20261225-3"></script>
-<script src="js/ledger.js?v=20261221-1"></script>
-<script src="js/analytics.js?v=20261225-3"></script>
-<script src="js/retail.js?v=20261225-3"></script>
+<script src="js/api.js?v=20261226-3"></script>
+<script src="js/app.js?v=20261226-3"></script>
+<script src="js/upload.js?v=20261226-3"></script>
+<script src="js/dashboard.js?v=20261226-3"></script>
+<script src="js/ledger.js?v=20261226-3"></script>
+<script src="js/analytics.js?v=20261226-3"></script>
+<script src="js/retail.js?v=20261226-3"></script>
 <script src="js/daily-sheet.js?v=20261225-3"></script>
-<script src="js/reports.js?v=20261225-3"></script>
+<script src="js/reports.js?v=20261226-3"></script>
 <script>
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=20261225-3").catch(err => {
+      navigator.serviceWorker.register("./sw.js?v=20261226-3").catch(err => {
         console.warn("Service worker registration failed", err);
       });
     });

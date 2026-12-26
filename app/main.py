@@ -8,7 +8,8 @@ import hmac
 import os
 import secrets
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
+from starlette.concurrency import run_in_threadpool
 from app.db import engine, Base
 from fastapi import UploadFile, File, Depends, Body
 import pandas as pd
@@ -41,9 +42,11 @@ from sqlalchemy.exc import OperationalError
 from decimal import Decimal
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response, JSONResponse
 
 app = FastAPI()
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=3)
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
@@ -315,6 +318,8 @@ def ensure_database_schema():
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_date_type ON transactions (date, type)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_party_date ON transactions (party_id, date)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_item_date ON transactions (item_type, date)")
+        # Bill verification uses prefix matching even under non-C collations.
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_source_prefix ON transactions (source_ref text_pattern_ops)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_transactions_outlet_date ON transactions (outlet_id, date)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_party_alias_normalized ON party_aliases (normalized_alias)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_daily_stock_date ON daily_stock (date)")
@@ -542,17 +547,11 @@ def get_user_accessible_outlets(db: Session, user: models.User):
             func.lower(models.Outlet.is_active) == "true"
         ).order_by(models.Outlet.name.asc()).all()
 
-    outlet_ids = [
-        row.outlet_id
-        for row in db.query(models.UserOutletAccess).filter(
-            models.UserOutletAccess.user_id == user.id
-        ).all()
-    ]
-    if not outlet_ids:
-        return []
-    return db.query(models.Outlet).filter(
-        models.Outlet.id.in_(outlet_ids),
-        func.lower(models.Outlet.is_active) == "true"
+    return db.query(models.Outlet).join(
+        models.UserOutletAccess, models.UserOutletAccess.outlet_id == models.Outlet.id
+    ).filter(
+        models.UserOutletAccess.user_id == user.id,
+        func.lower(models.Outlet.is_active) == "true",
     ).order_by(models.Outlet.name.asc()).all()
 
 
@@ -609,15 +608,27 @@ def get_active_session(db: Session, token: str | None):
     return session
 
 
-def get_current_user(
-    db: Session = Depends(get_db),
-    x_auth_token: str | None = Header(default=None)
-):
-    session = get_active_session(db, x_auth_token)
-    if not session:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    user = db.query(models.User).filter(models.User.id == session.user_id).first()
-    if not user or str(user.is_active or "true").lower() != "true":
+def authenticated_user(db, token):
+    from datetime import timezone
+    if not token:
+        return None
+    row = db.query(models.User, models.UserSession).join(
+        models.UserSession, models.UserSession.user_id == models.User.id
+    ).filter(models.UserSession.token == token).first()
+    if not row:
+        return None
+    user, session = row
+    if session.expires_at and session.expires_at < datetime.now(timezone.utc).replace(tzinfo=None):
+        db.delete(session)
+        db.commit()
+        return None
+    return user if str(user.is_active or "true").lower() == "true" else None
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db), x_auth_token: str | None = Header(default=None)):
+    # The middleware already authenticated protected routes. /auth/* uses this dependency directly.
+    user = getattr(request.state, "authenticated_user", None) or authenticated_user(db, x_auth_token)
+    if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
 
@@ -705,6 +716,11 @@ PUBLIC_PATH_PREFIXES = (
 PUBLIC_PATHS = {"/"}
 
 
+def check_request_user(token):
+    with SessionLocal() as db:
+        return authenticated_user(db, token)
+
+
 @app.middleware("http")
 async def auth_middleware(request, call_next):
     path = request.url.path
@@ -713,18 +729,11 @@ async def auth_middleware(request, call_next):
     if path in PUBLIC_PATHS or any(path.startswith(prefix) for prefix in PUBLIC_PATH_PREFIXES):
         return await call_next(request)
 
-    token = request.headers.get("X-Auth-Token")
-    db = SessionLocal()
-    try:
-        session = get_active_session(db, token)
-        if not session:
-            return JSONResponse(status_code=401, content={"error": "Authentication required"})
-        user = db.query(models.User).filter(models.User.id == session.user_id).first()
-        if not user or str(user.is_active or "true").lower() != "true":
-            return JSONResponse(status_code=401, content={"error": "Authentication required"})
-    finally:
-        db.close()
-
+    # Synchronous SQL on the event loop stalls all other requests.
+    user = await run_in_threadpool(check_request_user, request.headers.get("X-Auth-Token"))
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "Authentication required"})
+    request.state.authenticated_user = user
     return await call_next(request)
 
 @app.get("/")
@@ -744,8 +753,7 @@ def health_check_head():
 
 @app.get("/auth/setup-status")
 def auth_setup_status(db: Session = Depends(get_db)):
-    count = db.query(models.User).count()
-    return {"has_users": count > 0}
+    return {"has_users": db.query(models.User.id).first() is not None}
 
 
 @app.post("/auth/setup-owner")
@@ -1116,7 +1124,8 @@ def settled_retail_bill_keys(db: Session, txns):
     }
 
 
-def summarize_ledger_transactions(db: Session, txns):
+def ledger_bill_index(db, txns):
+    """Load only monetary columns, in bounded batches even for long date ranges."""
     bill_ids = set()
     for txn in txns:
         source_ref = str(getattr(txn, "source_ref", "") or "")
@@ -1128,16 +1137,25 @@ def summarize_ledger_transactions(db: Session, txns):
         except ValueError:
             continue
 
-    retail_bills = {
-        str(bill.id): bill
-        for bill in db.query(models.RetailBill).filter(
-            models.RetailBill.id.in_(list(bill_ids))
+    bill_ids = list(bill_ids)
+    bill = models.RetailBill
+    result = {}
+    for offset in range(0, len(bill_ids), 5000):
+        rows = db.query(bill.id, bill.total_amount, bill.paid_amount).filter(
+            bill.id.in_(bill_ids[offset:offset + 5000])
         ).all()
-    } if bill_ids else {}
-    return summarize_transactions(txns, retail_bills)
+        result.update((str(row.id), row) for row in rows)
+    return result
+
+
+def summarize_ledger_transactions(db: Session, txns):
+    return summarize_transactions(txns, ledger_bill_index(db, txns), indexed=True)
 
 
 def scoped_stock_histories(db, scope, end):
+    # Shared only by the subreports in a single read request.
+    if scope.get("_stock_end") == end and "_histories" in scope:
+        return scope["_histories"]
     outlet_ids = [outlet.id for outlet in scope["outlets"]] if scope["mode"] == "all" else [resolve_scope_outlet_id(scope)]
     return [StockHistory(db, outlet_id, end) for outlet_id in outlet_ids]
 
@@ -1160,18 +1178,15 @@ def financial_events(db, scope, start=None, end=None):
 def prepare_party_ledger_transactions(db, txns, as_of):
     if as_of < LEDGER_CUTOVER_DATE:
         return [txn for txn in txns if not is_cutover_opening(txn)]
-    party_ids = {txn.party_id for txn in txns if txn.party_id}
+    # Only historical transactions can contribute to the cutover opening.
+    # Keep all anchors for classification but never fetch modern bills twice.
+    legacy = [txn for txn in txns if txn.date < LEDGER_CUTOVER_DATE and not is_cutover_opening(txn)]
+    if not legacy:
+        return [txn for txn in txns if not is_cutover_opening(txn)]
+    party_ids = {txn.party_id for txn in legacy if txn.party_id}
     parties = {party.id: party for party in db.query(models.Party).filter(models.Party.id.in_(party_ids)).all()}
-    bill_ids = set()
-    for txn in txns:
-        value = retail_bill_id_from_source_ref(txn.source_ref)
-        if value:
-            try:
-                bill_ids.add(UUID(value))
-            except ValueError:
-                continue
-    bills = {str(bill.id): bill for bill in db.query(models.RetailBill).filter(models.RetailBill.id.in_(bill_ids)).all()} if bill_ids else {}
-    return project_cutover_openings(txns, parties, bills, settled_retail_bill_keys(db, txns), as_of)
+    return project_cutover_openings(txns, parties, ledger_bill_index(db, legacy),
+                                    settled_retail_bill_keys(db, legacy), as_of)
 
 
 def party_account_balances_as_of(db, scope, as_of):
@@ -1191,24 +1206,12 @@ def party_account_balances_as_of(db, scope, as_of):
         return {}
     txns = [txn for txn in prepare_party_ledger_transactions(db, txns, as_of) if txn.date >= LEDGER_CUTOVER_DATE]
 
-    bill_ids = set()
-    for txn in txns:
-        bill_id = retail_bill_id_from_source_ref(txn.source_ref)
-        if bill_id:
-            try:
-                bill_ids.add(UUID(bill_id))
-            except ValueError:
-                continue
-    bills = {
-        str(bill.id): bill
-        for bill in db.query(models.RetailBill).filter(models.RetailBill.id.in_(bill_ids)).all()
-    } if bill_ids else {}
-
+    bills = ledger_bill_index(db, txns)
     grouped = {}
     for txn in txns:
         grouped.setdefault(txn.party_id, []).append(txn)
     return {
-        party_id: build_account_ledger(summarize_transactions(rows, bills))[0]
+        party_id: build_account_ledger(summarize_transactions(rows, bills, indexed=True), balances_only=True)[0]
         for party_id, rows in grouped.items()
     }
 
@@ -1240,7 +1243,7 @@ def payment_direction_balance(balances, direction):
     return Decimal(balances.get("balance", 0))
 
 
-def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None, prepared=False):
+def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None, prepared=False, balances_only=False):
     as_of = as_of or ledger_today()
     mode = mode or ledger_mode_for_date(as_of)
     preserve_legacy = any(txn.party_id in PENDING_PARTY_IDS for txn in txns)
@@ -1255,7 +1258,7 @@ def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None
         txns = [txn for txn in txns if txn.date >= LEDGER_CUTOVER_DATE]
         balances, postings = build_account_ledger(
             summarize_ledger_transactions(db, txns),
-            opening_balances,
+            opening_balances, balances_only=balances_only,
         )
         balances["balance"] = balances["net"]
     else:
@@ -1263,7 +1266,7 @@ def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None
                 and not str(txn.source_ref or "").startswith("ledger-cutover:")]
         balances, _ = build_account_ledger(
             summarize_ledger_transactions(db, txns),
-            opening_balances,
+            opening_balances, balances_only=balances_only,
         )
         balances["balance"], postings = build_legacy_ledger(
             summarize_legacy_transactions(txns, settled_retail_bill_keys(db, txns)),
@@ -1271,6 +1274,8 @@ def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None
         )
 
     balances["ledger_mode"] = mode
+    if balances_only:
+        return balances, []
     ledger = []
     for posting in postings:
         row = {
@@ -1326,15 +1331,28 @@ def build_party_summary_for_period(ledger, opening_balances, closing_balances):
     }
 
 
-def build_party_ledger_window(db: Session, query, start=None, end=None):
+def quick_party_totals(db, party_id, scope, as_of):
+    from app.party_totals import modern_totals
+    ids = ([o.id for o in scope["outlets"]] if scope["mode"] == "all"
+           else [resolve_scope_outlet_id(scope)])
+    return modern_totals(db, party_id, ids, as_of)
+
+
+def build_party_ledger_window(db: Session, query, start=None, end=None, *, party_id, scope):
     as_of = end or ledger_today()
     mode = ledger_mode_for_date(as_of)
-    preserve_legacy = query.filter(models.Transaction.party_id.in_(PENDING_PARTY_IDS)).first() is not None
+    preserve_legacy = party_id in PENDING_PARTY_IDS
     if preserve_legacy:
         mode = LEGACY_LEDGER
     opening_balances = empty_balances()
     opening_balances["balance"] = Decimal("0")
     opening_balances["ledger_mode"] = mode
+    fast_opening = None
+    if start and start > LEDGER_CUTOVER_DATE and mode == ACCOUNT_LEDGER:
+        fast_opening = quick_party_totals(db, party_id, scope, start - timedelta(days=1))
+        if fast_opening is not None:
+            opening_balances = fast_opening
+            query = query.filter(models.Transaction.date >= start)
     txns = query.filter(models.Transaction.date <= as_of).order_by(
         models.Transaction.date, models.Transaction.created_at, models.Transaction.id
     ).all()
@@ -1344,9 +1362,9 @@ def build_party_ledger_window(db: Session, query, start=None, end=None):
         txns = [txn for txn in txns if txn.date >= LEDGER_CUTOVER_DATE]
     elif not preserve_legacy:
         txns = [txn for txn in txns if txn.date < LEDGER_CUTOVER_DATE]
-    if start:
+    if start and fast_opening is None:
         opening_txns = [txn for txn in txns if txn.date < start]
-        opening_balances, _ = build_ledger(db, opening_txns, mode=mode, as_of=as_of, prepared=True)
+        opening_balances, _ = build_ledger(db, opening_txns, mode=mode, as_of=as_of, prepared=True, balances_only=True)
 
     range_txns = [txn for txn in txns if not start or txn.date >= start]
     range_txns = filter_party_ledger_transactions(db, range_txns)
@@ -1422,17 +1440,7 @@ def build_balance_sheet_rows_from_ledger(
     projected_by_party = {}
     for txn in projected:
         projected_by_party.setdefault(txn.party_id, []).append(txn)
-    bill_ids = set()
-    for txn in all_txns:
-        value = retail_bill_id_from_source_ref(txn.source_ref)
-        if value:
-            try:
-                bill_ids.add(UUID(value))
-            except ValueError:
-                continue
-    bills = {str(bill.id): bill for bill in db.query(models.RetailBill).filter(
-        models.RetailBill.id.in_(bill_ids)
-    ).all()} if bill_ids else {}
+    bills = ledger_bill_index(db, projected)
 
     for party_id, party_data in grouped_parties.items():
         txns = [txn for txn in projected_by_party.get(party_id, []) if include_txn(txn)]
@@ -1448,7 +1456,7 @@ def build_balance_sheet_rows_from_ledger(
         old_balance = Decimal("0")
         purchases = Decimal("0")
         payment = Decimal("0")
-        for event in summarize_transactions(txns, bills):
+        for event in summarize_transactions(txns, bills, indexed=True):
             amount = Decimal(event["amount"])
             is_payment = event["entry_type"] == "PAYMENT"
             if event["date"] < target_date or event["entry_type"] == "OPENING":
@@ -2236,18 +2244,25 @@ def serialize_retail_bill(bill, items):
     }
 
 
+def current_party_balances(db, party_id, scope):
+    as_of = ledger_today()
+    totals = quick_party_totals(db, party_id, scope, as_of) if scope else None
+    if totals is not None:
+        return totals
+    query = db.query(models.Transaction).filter(models.Transaction.party_id == party_id)
+    if scope:
+        query = apply_outlet_scope(query, models.Transaction, scope)
+    txns = query.filter(models.Transaction.date <= as_of).order_by(
+        models.Transaction.date, models.Transaction.created_at, models.Transaction.id
+    ).all()
+    return build_ledger(db, txns, as_of=as_of, balances_only=True)[0]
+
+
 def retail_party_balance_after(db: Session, party_id, outlet_id=None):
     if not party_id:
         return None
-
-    txns_query = db.query(models.Transaction).filter(
-        models.Transaction.party_id == party_id
-    )
-    if outlet_id:
-        txns_query = txns_query.filter(models.Transaction.outlet_id == outlet_id)
-    txns = txns_query.order_by(models.Transaction.date, models.Transaction.created_at, models.Transaction.id).all()
-    balances, _ = build_ledger(db, txns)
-    return float(balances["balance"])
+    scope = {"mode": "single", "outlet_id": outlet_id} if outlet_id else None
+    return float(current_party_balances(db, party_id, scope)["balance"])
 
 
 def filter_party_ledger_transactions(db: Session, txns):
@@ -2375,13 +2390,12 @@ def get_or_create_party(
         update_party_details(party, party_type, phone, address)
         return party_id
 
-    alias = db.query(models.PartyAlias).filter_by(
-        normalized_alias=normalized
-    ).first()
+    party = db.query(models.Party).join(
+        models.PartyAlias, models.PartyAlias.party_id == models.Party.id
+    ).filter(models.PartyAlias.normalized_alias == normalized).first()
 
-    if alias:
-        party_id = alias.party_id
-        party = db.query(models.Party).filter_by(id=party_id).first()
+    if party:
+        party_id = party.id
         update_party_details(party, party_type, phone, address)
     else:
         party = models.Party(
@@ -2412,19 +2426,10 @@ def get_party_by_name(db: Session, party_name: str):
     if not normalized:
         return None
 
-    alias = db.query(models.PartyAlias).filter(
-        models.PartyAlias.normalized_alias == normalized
-    ).first()
-    if alias:
-        return db.query(models.Party).filter_by(id=alias.party_id).first()
-
-    alias = db.query(models.PartyAlias).filter(
-        models.PartyAlias.normalized_alias.contains(normalized)
-    ).first()
-    if not alias:
-        return None
-
-    return db.query(models.Party).filter_by(id=alias.party_id).first()
+    alias = models.PartyAlias
+    parties = db.query(models.Party).join(alias, models.Party.id == alias.party_id)
+    exact = parties.filter(alias.normalized_alias == normalized).first()
+    return exact or parties.filter(alias.normalized_alias.contains(normalized)).first()
 
 
 def normalize_payment_direction(value: str):
@@ -3862,7 +3867,7 @@ def get_party_ledger(
             return {"error": "Invalid end date"}
     if error := ledger_range_error(start, end, party_id):
         return {"error": error}
-    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end)
+    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end, party_id=party_id, scope=scope)
 
     if not txns:
         return {
@@ -3896,18 +3901,10 @@ def search_party(name: str, db: Session = Depends(get_db)):
     normalized = normalize_party_name(name)
 
     # --- Search aliases (limited for performance) ---
-    aliases = db.query(models.PartyAlias).filter(
+    matching_ids = db.query(models.PartyAlias.party_id).filter(
         models.PartyAlias.normalized_alias.contains(normalized)
-    ).limit(10).all()
-
-    if not aliases:
-        return {"results": []}
-
-    party_ids = list(set([a.party_id for a in aliases]))
-
-    parties = db.query(models.Party).filter(
-        models.Party.id.in_(party_ids)
-    ).all()
+    ).limit(10)
+    parties = db.query(models.Party).filter(models.Party.id.in_(matching_ids)).all()
 
     # --- Sort by name (better UX) ---
     parties = sorted(parties, key=lambda x: x.name)
@@ -3935,15 +3932,7 @@ def get_party_profile(name: str, db: Session = Depends(get_db), scope=Depends(ge
     if not party:
         return {"error": "Party not found"}
 
-    txns = apply_outlet_scope(
-        db.query(models.Transaction).filter(models.Transaction.party_id == party.id),
-        models.Transaction,
-        scope
-    ).order_by(
-        models.Transaction.date.asc(),
-        models.Transaction.created_at.asc()
-    ).all()
-    balances, _ = build_ledger(db, txns)
+    balances = current_party_balances(db, party.id, scope)
     serialized_balances = serialize_ledger_balances(balances)
     primary_balance = balances["balance"]
 
@@ -4077,20 +4066,24 @@ def get_ledger_by_name(
     start_date: str | None = None,
     end_date: str | None = None,
     db: Session = Depends(get_db),
-    scope=Depends(get_outlet_scope)
+    scope=Depends(get_outlet_scope),
+    page_size: int | None = None,
+    page: int = 0,
 ):
     if not name or not normalize_party_name(name):
         return {"error": "Invalid party name"}
 
+    if page < 0 or (page_size is not None and not 1 <= page_size <= 500):
+        return {"error": "Invalid ledger page"}
     normalized = normalize_party_name(name)
 
     # --- Step 1: Try EXACT match first (important) ---
-    alias = db.query(models.PartyAlias).filter(
-        models.PartyAlias.normalized_alias == normalized
-    ).first()
+    party = db.query(models.Party).join(
+        models.PartyAlias, models.PartyAlias.party_id == models.Party.id
+    ).filter(models.PartyAlias.normalized_alias == normalized).first()
 
-    if alias:
-        party_ids = [alias.party_id]
+    if party:
+        party_ids = [party.id]
     elif len(normalized) < 2:
         return {"error": "Party not found"}
     else:
@@ -4147,21 +4140,13 @@ def get_ledger_by_name(
     if error := ledger_range_error(start, end, party_id):
         return {"error": error}
 
-    party = db.query(models.Party).filter_by(id=party_id).first()
-    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end)
+    if party is None:
+        party = db.query(models.Party).filter_by(id=party_id).first()
+    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end, party_id=party_id, scope=scope)
 
-    if not txns:
-        return {
-            "party_name": party.name if party else name,
-            "total_balance": float(opening_balances["balance"]),
-            "balances": serialize_ledger_balances(opening_balances),
-            "summary": build_party_summary_for_period([], opening_balances, opening_balances),
-            "ledger_mode": mode,
-            "cutover_date": str(LEDGER_CUTOVER_DATE),
-            "ledger": []
-        }
-
-    return {
+    # Totals always cover the complete requested period. Page from the end
+    # while preserving chronological order and each posting's running balance.
+    result = {
         "party_name": party.name if party else name,
         "total_balance": float(balances["balance"]),
         "balances": serialize_ledger_balances(balances),
@@ -4170,6 +4155,14 @@ def get_ledger_by_name(
         "cutover_date": str(LEDGER_CUTOVER_DATE),
         "ledger": ledger
     }
+    if page_size is not None:
+        count = len(ledger)
+        page = min(page, max(0, (count - 1) // page_size))
+        stop = count - page * page_size
+        first = max(0, stop - page_size)
+        result.update(ledger=ledger[first:stop], page=page, row_count=count,
+                      first_row=first + 1 if count else 0, last_row=stop)
+    return result
 
 
 @app.get("/party/detail")
@@ -4264,7 +4257,7 @@ def export_report(
             scope
         )
 
-        opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end)
+        opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end, party_id=alias.party_id, scope=scope)
         if mode == ACCOUNT_LEDGER:
             rows = [{
                 "Date": format_export_date(row["date"]),
@@ -4366,25 +4359,25 @@ def export_report(
     if report_type == "outstanding":
         as_of = end or ledger_today()
         mode = ledger_mode_for_date(as_of)
-        query = apply_outlet_scope(db.query(models.Transaction).filter(
-            models.Transaction.party_id.isnot(None)
-        ), models.Transaction, scope)
-        query = query.filter(models.Transaction.date <= as_of)
-        if mode != ACCOUNT_LEDGER:
-            query = query.filter(models.Transaction.date < LEDGER_CUTOVER_DATE)
-        txns = query.order_by(models.Transaction.date, models.Transaction.created_at, models.Transaction.id).all()
         if mode == ACCOUNT_LEDGER:
-            txns = prepare_party_ledger_transactions(db, txns, as_of)
-        grouped = {}
-        for txn in txns:
-            grouped.setdefault(txn.party_id, []).append(txn)
-        parties = db.query(models.Party).filter(models.Party.id.in_(list(grouped))).order_by(models.Party.name).all()
+            by_party = party_account_balances_as_of(db, scope, as_of)
+            by_party.update({party_id: {"balance": amount}
+                             for party_id, amount in pending_legacy_balances_as_of(db, scope, as_of).items()})
+        else:
+            txns = apply_outlet_scope(db.query(models.Transaction).filter(
+                models.Transaction.party_id.isnot(None), models.Transaction.date <= as_of,
+            ), models.Transaction, scope).order_by(
+                models.Transaction.date, models.Transaction.created_at, models.Transaction.id
+            ).all()
+            grouped = {}
+            for txn in txns:
+                grouped.setdefault(txn.party_id, []).append(txn)
+            by_party = {party_id: build_ledger(db, group, mode=mode, as_of=as_of)[0]
+                        for party_id, group in grouped.items()}
+        parties = db.query(models.Party).filter(models.Party.id.in_(list(by_party))).order_by(models.Party.name).all()
         rows = []
         for party_row in parties:
-            balances, _ = build_ledger(
-                db, grouped[party_row.id], mode=mode, as_of=as_of,
-                prepared=(mode == ACCOUNT_LEDGER),
-            )
+            balances = by_party[party_row.id]
             if mode == ACCOUNT_LEDGER:
                 if party_row.id in PENDING_PARTY_IDS:
                     rows.append({
@@ -4481,14 +4474,23 @@ def export_report(
 
 
 @app.get("/dashboard")
-def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
+def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope), include_charts: bool = False):
 
     target_date = parse_input_date(date)
     if not target_date:
         return {"error": "Invalid date format"}
 
     try:
-        totals = db.query(
+        if ledger_mode_for_date(target_date) != ACCOUNT_LEDGER:
+            totals = db.query(
+                func.sum(receivable_case()).label("receivable"),
+                func.sum(payable_case()).label("payable")
+            ).filter(
+                models.Transaction.date <= target_date,
+                outlet_scope_filter(models.Transaction, scope)
+            ).first()
+
+        daily_operational = db.query(
             func.sum(
                 case(
                     (models.Transaction.type == "SALE", models.Transaction.amount),
@@ -4501,32 +4503,6 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
                     else_=0
                 )
             ).label("purchase"),
-            func.sum(receivable_case()).label("receivable"),
-            func.sum(payable_case()).label("payable")
-        ).filter(
-            models.Transaction.date <= target_date,
-            outlet_scope_filter(models.Transaction, scope)
-        ).first()
-
-        daily_totals = db.query(
-            func.sum(
-                case(
-                    (models.Transaction.type == "SALE", models.Transaction.amount),
-                    else_=0
-                )
-            ).label("sales"),
-            func.sum(
-                case(
-                    (models.Transaction.type == "PURCHASE", models.Transaction.amount),
-                    else_=0
-                )
-            ).label("purchase")
-        ).filter(
-            models.Transaction.date == target_date,
-            outlet_scope_filter(models.Transaction, scope)
-        ).first()
-
-        daily_operational = db.query(
             func.sum(
                 case(
                     (
@@ -4549,26 +4525,6 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
             ).label("dressed_sales_amount"),
             func.sum(
                 case(
-                    (
-                        (models.Transaction.type == "PAYMENT") &
-                        (models.Transaction.category == "RECEIVED"),
-                        models.Transaction.amount
-                    ),
-                    else_=0
-                )
-            ).label("payments_received"),
-            func.sum(
-                case(
-                    (
-                        (models.Transaction.type == "PAYMENT") &
-                        (models.Transaction.category == "PAID"),
-                        models.Transaction.amount
-                    ),
-                    else_=0
-                )
-            ).label("payments_paid"),
-            func.sum(
-                case(
                     (models.Transaction.type == "MORTALITY", models.Transaction.weight),
                     else_=0
                 )
@@ -4584,8 +4540,8 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
             outlet_scope_filter(models.Transaction, scope)
         ).first()
 
-        sales = daily_totals.sales or 0
-        purchase = daily_totals.purchase or 0
+        sales = daily_operational.sales or 0
+        purchase = daily_operational.purchase or 0
         unclassified = {}
         if ledger_mode_for_date(target_date) == ACCOUNT_LEDGER:
             party_balances = party_account_balances_as_of(db, scope, target_date)
@@ -4597,8 +4553,6 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
             payable = totals.payable or 0
         retail_sales = daily_operational.retail_sales or 0
         dressed_sales_amount = daily_operational.dressed_sales_amount or 0
-        payments_received = daily_operational.payments_received or 0
-        payments_paid = daily_operational.payments_paid or 0
         mortality_weight = daily_operational.mortality_weight or 0
         mortality_quantity = daily_operational.mortality_quantity or 0
 
@@ -4621,7 +4575,7 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
     except Exception as e:
         return {"error": "Dashboard calculation failed", "details": str(e)}
 
-    return {
+    result = {
         "date": str(target_date),
 
         "purchase": float(purchase or 0),
@@ -4648,6 +4602,11 @@ def get_dashboard(date: str, db: Session = Depends(get_db), scope=Depends(get_ou
         "process_status": "Processed" if is_processed else "Pending",
         "process_meta": process_meta
     }
+    if include_charts:
+        shared = dict(scope, _stock_end=target_date, _histories=histories)
+        result["trend"] = get_trend(str(target_date - timedelta(days=6)), date, db, shared)
+        result["inventory"] = inventory_by_item(date, db, shared)["inventory"]
+    return result
 
 
 @app.get("/top-debtors")
@@ -4744,6 +4703,20 @@ def top_payables(db: Session = Depends(get_db), scope=Depends(get_outlet_scope))
             {"party_name": row.name, "balance": float(row.balance or 0)}
             for row in rows
         ]
+    }
+
+
+@app.get("/analytics/overview")
+def analytics_overview(start_date: str, end_date: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
+    start, end = parse_input_date(start_date), parse_input_date(end_date)
+    if not start or not end or start > end:
+        return {"error": "Invalid date range"}
+    shared = dict(scope, _stock_end=end, _histories=scoped_stock_histories(db, scope, end))
+    return {
+        "summary": analytics_summary(start_date, end_date, db, shared),
+        "trend": get_trend(start_date, end_date, db, shared),
+        "leakage": leakage_trend(start_date, end_date, db, shared),
+        "profitByItem": profit_by_item(start_date, end_date, db, shared),
     }
 
 
@@ -5184,12 +5157,7 @@ def get_payment_receipt(receipt_id: UUID, db: Session = Depends(get_db), current
     ).first()
     if not receipt:
         return {"error": "Payment receipt not found"}
-    txns = db.query(models.Transaction).filter(models.Transaction.party_id == receipt.party_id).order_by(
-        models.Transaction.date.asc(),
-        models.Transaction.created_at.asc()
-    ).all()
-    txns = [txn for txn in txns if txn.outlet_id == current_outlet.id]
-    balances, _ = build_ledger(db, txns)
+    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
     return serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))
 
 
@@ -5277,14 +5245,7 @@ def create_payment_receipt(payload: dict = Body(...), db: Session = Depends(get_
         return {"error": "Saving payment receipt failed", "details": str(e)}
 
     db.refresh(receipt)
-    txns = db.query(models.Transaction).filter(
-        models.Transaction.party_id == party_id,
-        models.Transaction.outlet_id == current_outlet.id
-    ).order_by(
-        models.Transaction.date.asc(),
-        models.Transaction.created_at.asc()
-    ).all()
-    balances, _ = build_ledger(db, txns)
+    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
     return {"receipt": serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))}
 
 
@@ -5375,14 +5336,7 @@ def update_payment_receipt(receipt_id: UUID, payload: dict = Body(...), db: Sess
         return {"error": "Updating payment receipt failed", "details": str(e)}
 
     db.refresh(receipt)
-    txns = db.query(models.Transaction).filter(
-        models.Transaction.party_id == party_id,
-        models.Transaction.outlet_id == current_outlet.id
-    ).order_by(
-        models.Transaction.date.asc(),
-        models.Transaction.created_at.asc()
-    ).all()
-    balances, _ = build_ledger(db, txns)
+    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
     return {"receipt": serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))}
 
 
@@ -5576,8 +5530,9 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
                  paid_amount, ice_amount, total_amount, notes)):
             return {"error": "Existing bill differs or failed reconciliation. Review bill history before retrying.",
                     "conflict": True}
-        return {"status": "success", "verified": True,
-                "bill": get_retail_bill(request_id, db, current_outlet)}
+        data = serialize_retail_bill(existing, items)
+        data["party_balance"] = retail_party_balance_after(db, existing.party_id, existing.outlet_id)
+        return {"status": "success", "verified": True, "bill": data}
 
     bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
     party_id = None
@@ -5672,7 +5627,8 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
             source_ref=f"retail-payment:{bill.id}"
         ))
 
-    recompute_dressed_stock_remaining(db, target_date, current_outlet.id)
+    if any(item["line_type"] == "DRESSED" for item in normalized_items):
+        recompute_dressed_stock_remaining(db, target_date, current_outlet.id)
     return commit_verified_retail_bill(db, bill, "created")
 
 
@@ -6613,7 +6569,7 @@ def inventory_by_item(date: str, db: Session = Depends(get_db), scope=Depends(ge
     if not target_date:
         return {"error": "Invalid date format"}
 
-    snapshot = StockHistory(db, resolve_scope_outlet_id(scope), target_date).snapshot(target_date)
+    snapshot = scoped_stock_histories(db, scope, target_date)[0].snapshot(target_date)
     return {
         "warning": snapshot["warning"],
         "inventory": [{

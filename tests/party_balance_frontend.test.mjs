@@ -282,3 +282,37 @@ test('dashboard shows pending exposure separately and expands discrepancies',asy
   assert.equal(panel.open,true);
   assert.match(details.rows.at(-1).textContent,/Bill 7.*Missing posting/);
 });
+
+test("only concurrent cached reads share a request and writes separate generations", async () => {
+  const pending = [];
+  const app = context({window:{}, document:{getElementById:()=>null},
+    fetch: async (_, options) => {
+      if (options.method === "POST") return {ok:true, json:async()=>({status:"success"})};
+      return new Promise(resolve => pending.push(value=>resolve({ok:true, json:async()=>value})));
+    }});
+  vm.runInContext(source("api"), app);
+  const read = () => app.apiCall("/party-directory","GET",null,{}, {cache:true});
+  const first = read(), second = read();
+  assert.equal(pending.length,1);
+  await app.apiCall("/party-directory","POST");
+  const fresh = read();
+  assert.equal(pending.length,2);
+  pending[1](2);
+  pending[0](1);
+  assert.deepEqual(await Promise.all([first,second,fresh]),[1,1,2]);
+  assert.equal(await read(),2);
+  const verify = [app.apiCall("/process-day/items"),app.apiCall("/process-day/items")];
+  assert.equal(pending.length,4);
+  pending[2](3);
+  pending[3](4);
+  assert.deepEqual(await Promise.all(verify),[3,4]);
+});
+
+test("overlapping party profile reads share work without caching a balance", async () => {
+  let calls = 0;
+  const app = context({window:{},fetch:async()=>({ok:true,json:async()=>++calls})});
+  vm.runInContext(source("api"),app);
+  const read = () => app.apiCall("/party/profile?name=example");
+  assert.deepEqual(await Promise.all([read(),read()]),[1,1]);
+  assert.equal(await read(),2);
+});

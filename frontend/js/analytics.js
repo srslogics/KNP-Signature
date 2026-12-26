@@ -26,30 +26,38 @@ async function loadAnalytics() {
     return;
   }
 
+  window.loadCharts();
   resetAnalyticsView();
 
+  const range = `?start_date=${start}&end_date=${end}`;
   const endpoints = {
-    trend: `/analytics/trend?start_date=${start}&end_date=${end}`,
-    summary: `/analytics/summary?start_date=${start}&end_date=${end}`,
-    leakage: `/analytics/leakage?start_date=${start}&end_date=${end}`,
-    debtors: `/top-debtors?start_date=${start}&end_date=${end}`,
-    profitByItem: `/analytics/profit-by-item?start_date=${start}&end_date=${end}`,
-    itemVolume: `/analytics/item-volume?start_date=${start}&end_date=${end}`,
-    paymentModes: `/analytics/payment-modes?start_date=${start}&end_date=${end}`
+    debtors: "/top-debtors" + range,
+    itemVolume: "/analytics/item-volume" + range,
+    paymentModes: "/analytics/payment-modes" + range
   };
-
-  const cachedTrend = getCachedResponse(endpoints.trend);
-  const cachedSummary = getCachedResponse(endpoints.summary);
-  if (cachedSummary) renderAnalyticsSummary(cachedSummary);
-  if (cachedTrend) renderTrendCharts(cachedTrend);
-
-  loadAnalyticsPart(endpoints.summary, null, renderAnalyticsSummary, requestToken);
-  loadAnalyticsPart(endpoints.trend, [], renderTrendCharts, requestToken);
-  loadAnalyticsPart(endpoints.leakage, [], renderLeakageChart, requestToken);
+  loadAnalyticsOverview(range, requestToken);
   loadAnalyticsPart(endpoints.debtors, { top_debtors: [] }, renderDebtorChart, requestToken);
-  loadAnalyticsPart(endpoints.profitByItem, [], renderProfitByItemChart, requestToken);
   loadAnalyticsPart(endpoints.itemVolume, [], renderItemVolumeChart, requestToken);
   loadAnalyticsPart(endpoints.paymentModes, [], renderPaymentModeChart, requestToken);
+}
+
+async function loadAnalyticsOverview(range, token) {
+  const data = await optionalApiCall("/analytics/overview" + range, null, "GET", null, { cache: false });
+  if (!isActivePage("analytics") || token !== analyticsRequestToken) return;
+  if (!data?.summary) {
+    // During a rolling deployment older servers only support individual reports.
+    loadAnalyticsPart("/analytics/summary" + range, null, renderAnalyticsSummary, token);
+    loadAnalyticsPart("/analytics/trend" + range, [], renderTrendCharts, token);
+    loadAnalyticsPart("/analytics/leakage" + range, [], renderLeakageChart, token);
+    loadAnalyticsPart("/analytics/profit-by-item" + range, [], renderProfitByItemChart, token);
+    return;
+  }
+  renderAnalyticsSummary(data.summary);
+  await window.loadCharts();
+  if (!isActivePage("analytics") || token !== analyticsRequestToken) return;
+  renderTrendCharts(data.trend);
+  renderLeakageChart(data.leakage);
+  renderProfitByItemChart(data.profitByItem);
 }
 
 function renderAnalyticsSummary(summary) {
@@ -66,6 +74,7 @@ function renderAnalyticsSummary(summary) {
 async function loadAnalyticsPart(url, fallback, renderer, requestToken) {
   try {
     const data = await optionalApiCall(url, fallback, "GET", null, { loader: false, cache: true });
+    if (renderer !== renderAnalyticsSummary) await window.loadCharts();
     if (!isActivePage("analytics") || requestToken !== analyticsRequestToken) return;
     renderer(data);
   } catch (e) {

@@ -49,7 +49,26 @@ function clearCachedResponsesByPrefix(prefix, method = "GET") {
   });
 }
 
+// Coalesce simultaneous identical reads only. A write invalidates the generation,
+// and verification requests must always reach the server independently.
+const pendingReads = new Map();
 async function apiCall(url, method = "GET", body = null, headers = {}, apiOptions = {}) {
+  const shareRead = apiOptions.cache === true || url.startsWith("/party/profile?");
+  if (method !== "GET" || !shareRead || Object.keys(headers).length) {
+    return requestApi(url, method, body, headers, apiOptions);
+  }
+  const key = cacheGeneration + ":" + (apiOptions.cache === true) + ":" + cacheKeyFor(method, url);
+  if (pendingReads.has(key)) return pendingReads.get(key);
+  const pending = requestApi(url, method, body, headers, apiOptions);
+  pendingReads.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    pendingReads.delete(key);
+  }
+}
+
+async function requestApi(url, method, body, headers, apiOptions) {
     const shouldShowLoader = apiOptions.loader === true || method !== "GET";
     const useCache = apiOptions.cache === true && method === "GET";
     const cacheKey = cacheKeyFor(method, url);

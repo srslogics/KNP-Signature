@@ -22,7 +22,7 @@ function dedupeLedgerPartyResults(parties) {
   return Array.from(merged.values()).sort((a, b) => String(a?.name || "").localeCompare(String(b?.name || "")));
 }
 
-async function searchLedger() {
+async function searchLedger(page = 0, showAll = false, previousSearch = null) {
     const request = ++ledgerRequest;
     const name = document.getElementById("party").value;
     const startDate = document.getElementById("ledgerStartDate")?.value;
@@ -44,22 +44,34 @@ async function searchLedger() {
     const payable = document.getElementById("payableBalance");
     const summary = document.getElementById("partySummary");
 
+    const search = JSON.stringify([name, startDate, endDate]);
+    if (previousSearch !== search) {
+      page = 0;
+      showAll = false;
+    }
+    const pager = document.getElementById("ledgerPager");
+    if (pager) pager.hidden = true;
+    clearTimeout(partySuggestTimer);
     // --- Loading state
     setLedgerMode("legacy");
     body.innerHTML = `<tr><td colspan="6" class="empty">Loading...</td></tr>`;
-    total.innerText = "₹ 0";
-    if (receivable) receivable.innerText = "₹ 0";
-    if (payable) payable.innerText = "₹ 0";
+    total.innerText = "…";
+    if (receivable) receivable.innerText = "…";
+    if (payable) payable.innerText = "…";
     if (summary) summary.innerHTML = "";
 
     try {
       const params = new URLSearchParams({ name });
+      if (!showAll) {
+        params.set("page_size", "100");
+        params.set("page", String(page));
+      }
       if (startDate) params.set("start_date", startDate);
       if (endDate) params.set("end_date", endDate);
 
       const data = await apiCall(`/party/ledger?${params.toString()}`);
 
-      if (request !== ledgerRequest) return;
+      if (request !== ledgerRequest || body !== document.getElementById("ledgerBody")) return;
       if (data.error) {
         body.innerHTML = `<tr><td colspan="6" class="empty"></td></tr>`;
         body.querySelector("td").innerText = data.error;
@@ -96,10 +108,25 @@ async function searchLedger() {
       if (payable) payable.innerText = formatMoney(data.balances?.payable || 0);
       renderPartySummary(data.summary ? { summary: data.summary, ledger_mode: data.ledger_mode } : null);
 
+      if (pager && data.row_count > 100) {
+        const older = document.getElementById("ledgerOlder");
+        const newer = document.getElementById("ledgerNewer");
+        older.disabled = data.first_row === 1;
+        newer.disabled = data.page === 0;
+        older.onclick = () => searchLedger(data.page + 1, false, search);
+        newer.onclick = () => searchLedger(data.page - 1, false, search);
+        document.getElementById("ledgerAll").onclick = () => searchLedger(0, true, search);
+        document.getElementById("ledgerRange").innerText =
+          `Entries ${data.first_row}–${data.last_row} of ${data.row_count} · Totals cover the full period`;
+        pager.hidden = false;
+      }
+
       // --- Populate table
       body.innerHTML = "";
 
-      data.ledger.forEach(row => {
+      let batch = document.createDocumentFragment?.() || body;
+      for (let index = 0; index < data.ledger.length; index++) {
+        const row = data.ledger[index];
         const tr = document.createElement("tr");
         const detailParts = [
           row.category,
@@ -128,11 +155,18 @@ async function searchLedger() {
           appendCell(tr, formatMoney(row.balance));
         }
 
-        body.appendChild(tr);
-      });
+        batch.appendChild(tr);
+        if (batch !== body && (index % 150 === 149 || index + 1 === data.ledger.length)) {
+          body.appendChild(batch);
+          if (index + 1 < data.ledger.length) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (request !== ledgerRequest || body !== document.getElementById("ledgerBody")) return;
+          }
+        }
+      }
 
     } catch (e) {
-      if (request !== ledgerRequest) return;
+      if (request !== ledgerRequest || body !== document.getElementById("ledgerBody")) return;
       console.error(e);
       body.innerHTML = `<tr><td colspan="6" class="empty">Error loading data</td></tr>`;
       showToast("Ledger fetch failed");
@@ -181,17 +215,18 @@ async function searchLedger() {
         suggestions.innerHTML = "";
         if (typeof hideSuggestionBox === "function") hideSuggestionBox(boxId);
       }
-    }, 250);
+    }, 150);
   }
 
+  const ledgerNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
   function formatMoney(value) {
-    return "₹ " + Number(value || 0).toLocaleString();
+    return "₹ " + ledgerNumber.format(Number(value || 0));
   }
 
   function formatLedgerNumber(value) {
     const num = Number(value || 0);
     if (!Number.isFinite(num) || num === 0) return "-";
-    return num.toLocaleString(undefined, { maximumFractionDigits: 3 });
+    return ledgerNumber.format(num);
   }
 
   function formatLedgerAccount(value) {
