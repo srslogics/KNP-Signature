@@ -316,3 +316,81 @@ test("overlapping party profile reads share work without caching a balance", asy
   assert.deepEqual(await Promise.all([read(),read()]),[1,1]);
   assert.equal(await read(),2);
 });
+
+test("stalled ledger body recovers once, concurrent reads share work and later reads stay fresh", async () => {
+  let calls = 0;
+  const timers = [];
+  const app = context({window:{}, AbortController,
+    setTimeout:(fn,ms)=>{ timers.push(ms); return setTimeout(fn, 5); },
+    fetch:async (_, {signal})=>{
+      const n = ++calls;
+      return {ok:true,status:200,json:()=> n === 1
+        ? new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason)))
+        : Promise.resolve({total_balance:n})};
+    }});
+  vm.runInContext(source('api'), app);
+  app.wait = async()=>{};
+  const read = () => app.apiCall('/party/ledger?name=test&page_size=100&page=0');
+  const [a,b] = await Promise.all([read(),read()]);
+  assert.equal(a.total_balance,2);
+  assert.equal(b.total_balance,2);
+  assert.deepEqual(timers,[3200,5000]);
+  assert.equal((await read()).total_balance,3);
+});
+
+test("interactive reads stop after two failed attempts and never retry a rejected request", async () => {
+  let calls = 0;
+  const app = context({window:{}, AbortController, fetch:async()=>({status:++calls <= 2 ? 503 : 403,ok:false})});
+  vm.runInContext(source('api'),app);
+  app.wait = async()=>{};
+  await assert.rejects(app.apiCall('/retail-bills/next-number?date=2026-12-26'), /503/);
+  assert.equal(calls,2);
+  await assert.rejects(app.apiCall('/party/profile?name=test'), /403/);
+  assert.equal(calls,3);
+});
+
+test("bill number previews ignore obsolete dates, manual input and failed online requests", async () => {
+  const fields = {retailDate:{value:"2026-12-25"},retailBillNumber:{value:""}};
+  const pending = [];
+  const app = context({navigator:{onLine:true},getSelectedOutletId:()=>'one',
+    document:{getElementById:id=>fields[id]},optionalApiCall:()=>new Promise(resolve=>pending.push(resolve))});
+  vm.runInContext(source("retail"),app);
+  app.renderRetailPreviewFromForm=()=>{};
+  app.getPendingRetailBills=()=>[];
+  const old = app.refreshRetailBillNumber();
+  fields.retailDate.value = "2026-12-26";
+  const fresh = app.refreshRetailBillNumber();
+  pending[1]({bill_number:'8'});
+  await fresh;
+  pending[0]({bill_number:'7'});
+  await old;
+  assert.equal(fields.retailBillNumber.value,'8');
+  const manual = app.refreshRetailBillNumber();
+  fields.retailBillNumber.value = '19';
+  pending[2]({bill_number:'9'});
+  await manual;
+  assert.equal(fields.retailBillNumber.value,'19');
+  fields.retailBillNumber.value = '';
+  const failed = app.refreshRetailBillNumber();
+  pending[3](null);
+  await failed;
+  assert.equal(fields.retailBillNumber.value,'');
+});
+
+test("billing profile starts without the directory and cannot cross customers or outlets",async()=>{
+  const input={value:'Alpha',dataset:{}};
+  let outlet='a', resolve;
+  const app = context({getSelectedOutletId:()=>outlet,document:{getElementById:id=>id==='retailCustomerName'?input:null},
+    optionalApiCall:url=>{assert.match(url,/^\/party\/profile/);return new Promise(r=>resolve=r);}});
+  vm.runInContext(source('retail'),app);
+  app.scheduleRetailPreviewRender=()=>{};
+  for(const [change,expected] of [[()=>input.value='Beta',0],[()=>outlet='b',0],[()=>{},45]]){
+    input.value='Alpha';
+    const load=app.hydrateRetailCustomerProfile('Alpha');
+    change();
+    resolve({party:{name:'Alpha',balance_after:45}});
+    await load;
+    assert.equal(app.getRetailPartyBalance('regular'),expected);
+  }
+  assert.equal(app.getRetailPartyBalance('regular'),45);
+});

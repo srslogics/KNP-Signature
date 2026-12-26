@@ -131,3 +131,65 @@ def test_ledger_pages_keep_full_summary_and_running_balances(db, endpoints):
         assert page["total_balance"] == full["total_balance"]
     assert "error" in read(**args, page_size=0)
     assert "error" in read(**args, page=-1)
+
+
+def test_combined_session_and_outlet_lookup_is_scoped_and_fresh(db, endpoints, monkeypatch):
+    from fastapi import HTTPException
+    import pytest
+    monkeypatch.setitem(endpoints, "HTTPException", HTTPException)
+    a, b, disabled = outlet(db), outlet(db), outlet(db)
+    disabled.is_active = "false"
+    staff = models.User(username="counter", password_hash="unused", role="STAFF")
+    db.add(staff)
+    db.flush()
+    session = models.UserSession(user_id=staff.id, token="test",
+        expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1))
+    db.add(session)
+    db.add_all([models.UserOutletAccess(user_id=staff.id, outlet_id=shop.id) for shop in (a, disabled)])
+    other_id = str(b.id)
+    db.commit()
+    calls = []
+    event.listen(db.get_bind(), "before_cursor_execute", lambda *args: calls.append(args[2]))
+    def read():
+        return endpoints["authenticated_user"](db, "test", include_outlets=True)
+    user, allowed = read()
+    assert user is staff and allowed == [a]
+    request = SimpleNamespace(state=SimpleNamespace(authenticated_outlets=allowed))
+    select = endpoints["get_outlet_scope"]
+    assert select(request, db, user, str(a.id))["selected"] == a
+    for forbidden in ("ALL", other_id):
+        with pytest.raises(HTTPException) as exc:
+            select(request, db, user, forbidden)
+        assert exc.value.status_code == 403
+    assert len(calls) == 1
+    db.query(models.UserOutletAccess).delete()
+    db.commit()
+    assert read() == (staff, [])
+    staff.role = "OWNER"
+    db.commit()
+    assert set(read()[1]) == {a, b}
+    staff.is_active = "false"
+    db.commit()
+    assert read() is None
+    staff.is_active = "true"
+    session.expires_at -= timedelta(days=2)
+    db.commit()
+    assert read() is None
+
+
+def test_history_pages_stable_for_tied_timestamps_and_mixed_lines(db, endpoints):
+    from uuid import UUID
+    shop, other = outlet(db), outlet(db)
+    for i in range(1, 5):
+        bill = models.RetailBill(id=UUID(int=(10 << 124) + i), outlet_id=(other if i == 4 else shop).id,
+            date=DAY, bill_number=str(i), created_at=datetime(2026, 9, 2))
+        db.add(bill)
+        db.flush()
+        for kind in ("STANDARD", "DRESSED", "STANDARD"):
+            db.add(models.RetailBillItem(bill_id=bill.id, item_name="BB", line_type=kind))
+    db.commit()
+    read = endpoints["list_retail_bills"]
+    pages = [read(date=str(DAY), db=db, current_outlet=shop, limit=2, offset=i) for i in (0, 2)]
+    assert [page["has_more"] for page in pages] == [True, False]
+    assert [(row["bill_number"], row["bill_mode"]) for page in pages for row in page["results"]] == [
+        ("3", "both"), ("2", "both"), ("1", "both")]

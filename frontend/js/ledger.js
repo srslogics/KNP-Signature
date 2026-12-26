@@ -1,5 +1,6 @@
 let ledgerRequest = 0;
 let partySuggestTimer = null;
+let suggestionRequest = 0;
 
 function dedupeLedgerPartyResults(parties) {
   const merged = new Map();
@@ -52,6 +53,8 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
     const pager = document.getElementById("ledgerPager");
     if (pager) pager.hidden = true;
     clearTimeout(partySuggestTimer);
+    ++suggestionRequest;
+    if (typeof hideSuggestionBox === "function") hideSuggestionBox("ledgerPartySuggestBox");
     // --- Loading state
     setLedgerMode("legacy");
     body.innerHTML = `<tr><td colspan="6" class="empty">Loading...</td></tr>`;
@@ -168,7 +171,7 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
     } catch (e) {
       if (request !== ledgerRequest || body !== document.getElementById("ledgerBody")) return;
       console.error(e);
-      body.innerHTML = `<tr><td colspan="6" class="empty">Error loading data</td></tr>`;
+      body.innerHTML = `<tr><td colspan="6" class="empty">Ledger unavailable. Click View ledger to retry.</td></tr>`;
       showToast("Ledger fetch failed");
     }
   }
@@ -179,6 +182,7 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
     const boxId = "ledgerPartySuggestBox";
     const name = input?.value.trim();
 
+    const attempt = ++suggestionRequest;
     if (!suggestions) return;
 
     clearTimeout(partySuggestTimer);
@@ -192,7 +196,7 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
     partySuggestTimer = setTimeout(async () => {
       try {
         const data = await apiCall(`/party/search?name=${encodeURIComponent(name)}`);
-        if (input.value.trim() !== name) return;
+        if (attempt !== suggestionRequest || input !== document.getElementById("party") || input.value.trim() !== name) return;
         suggestions.innerHTML = "";
 
         const results = dedupeLedgerPartyResults(data.results || []);
@@ -211,6 +215,7 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
           });
         }
       } catch (e) {
+        if (attempt !== suggestionRequest) return;
         console.error(e);
         suggestions.innerHTML = "";
         if (typeof hideSuggestionBox === "function") hideSuggestionBox(boxId);

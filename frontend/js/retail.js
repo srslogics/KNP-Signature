@@ -45,6 +45,7 @@ let retailBillHistoryLoaded = false;
 let retailBillHistoryHasMore = false;
 let retailBillHistoryNextOffset = 0;
 let retailBillHistoryRequestId = 0;
+let retailNumberRequest = 0;
 const retailPartyBalanceByMode = {
   regular: 0,
   dressed: 0
@@ -276,6 +277,7 @@ async function initRetailPage() {
 
   regularDate.value = formatDateInput(new Date());
   regularDate.addEventListener("change", async () => {
+    if (!currentRetailBill) retailField("regular", "billNumber").value = "";
     resetRetailBillHistoryState();
     await Promise.all([refreshRetailBillNumber(), loadRetailBills(true)]);
     if (retailBillingMode === "dressed") {
@@ -355,14 +357,26 @@ async function initRetailPage() {
   attachRetailConnectivityListeners();
   addRegularRetailRow();
   addDressedRetailRow();
+  const numberReady = refreshRetailBillNumber("regular");
   const shortcuts = ensureRetailShortcutsLoaded();
   renderRetailOfflineBanner();
   syncRetailSettlementUi();
   setRetailBillingMode("regular", { loadHistory: false });
-  refreshRetailBillNumber();
   scheduleRetailPreviewRender();
-  loadRetailBills();
-  setTimeout(() => ensureRetailPartyDirectoryLoaded(), 120);
+  // Let the number and shortcuts start before competing background reads.
+  // Expanding history early still starts the read immediately.
+  const history = document.getElementById("retailBillHistorySection");
+  const initialHistoryRequest = retailBillHistoryRequestId;
+  const warmHistory = () => {
+    if (regularDate === retailField("regular", "date") &&
+        initialHistoryRequest === retailBillHistoryRequestId) loadRetailBills();
+  };
+  history?.addEventListener("toggle", warmHistory, { once: true });
+  numberReady.then(() => {
+    if (regularDate !== retailField("regular", "date")) return;
+    warmHistory();
+    ensureRetailPartyDirectoryLoaded();
+  });
   setTimeout(() => syncPendingRetailBills(true), 320);
   retailPageBootstrapped = true;
   await shortcuts;
@@ -790,13 +804,9 @@ async function fetchRetailPartyProfile(name) {
   const query = String(name || "").trim();
   if (query.length < 2) return null;
   const data = await optionalApiCall(`/party/profile?name=${encodeURIComponent(query)}`, null, "GET", null, { cache: false });
-  const party = data?.party;
-  if (!party) return null;
-  retailPartyDirectoryCache = retailPartyDirectoryCache.filter(
-    existing => normalizeRetailPartyLookup(existing.name) !== normalizeRetailPartyLookup(party.name)
-  );
-  retailPartyDirectoryCache.push(party);
-  return party;
+  // Keep the directory limited to contact info. Balances vary with the
+  // outlet and can change after any payment or sale.
+  return data?.party || null;
 }
 
 function renderRetailPartyMatches(boxId, suggestions, parties, onPick) {
@@ -1088,28 +1098,21 @@ async function refreshRetailBillNumber(mode = retailBillingMode) {
   const billNumber = retailField(mode, "billNumber");
   if (!date || !billNumber) return;
 
-  try {
-    let nextNumber = "1";
-
-    if (navigator.onLine) {
-      const data = await optionalApiCall(
-        `/retail-bills/next-number?date=${encodeURIComponent(date)}`,
-        { bill_number: "1" },
-        "GET",
-        null,
-        { cache: false }
-      );
-      nextNumber = data.bill_number || "1";
-    }
-
-    billNumber.value = computeNextRetailBillNumber(date, nextNumber);
-    if (mode === retailBillingMode) {
-      renderRetailPreviewFromForm();
-    }
-  } catch (e) {
-    console.error(e);
-    billNumber.value = computeNextRetailBillNumber(date, "1");
-  }
+  const request = ++retailNumberRequest;
+  const outlet = getSelectedOutletId();
+  const original = billNumber.value;
+  const data = navigator.onLine
+    ? await optionalApiCall(`/retail-bills/next-number?date=${encodeURIComponent(date)}`,
+                            null, "GET", null, { cache: false })
+    : null;
+  if (request !== retailNumberRequest || currentRetailBill || outlet !== getSelectedOutletId() ||
+      date !== retailField(mode, "date")?.value || billNumber !== retailField(mode, "billNumber") ||
+      billNumber.value !== original) return;
+  // Only the save transaction allocates a number. Never show a fictitious
+  // online number when the preview request failed.
+  billNumber.value = navigator.onLine && !data?.bill_number
+    ? "" : computeNextRetailBillNumber(date, data?.bill_number || "1");
+  if (mode === retailBillingMode) renderRetailPreviewFromForm();
 }
 
 function addRegularRetailRow(item = null) {
@@ -1969,14 +1972,13 @@ async function loadRetailBills(force = false, append = false) {
     params.set("offset", String(offset));
     const query = params.toString();
     const data = navigator.onLine
-      ? await optionalApiCall(
+      ? await apiCall(
           `/retail-bills${query ? `?${query}` : ""}`,
-          { results: [], has_more: false, next_offset: offset },
-          "GET",
-          null,
+          "GET", null, {},
           { cache: !force }
         )
       : { results: [], has_more: false, next_offset: offset };
+    if (data?.error || !Array.isArray(data?.results)) throw new Error("Bill history unavailable");
 
     if (requestId !== retailBillHistoryRequestId) return;
 
@@ -2163,7 +2165,7 @@ function startNextRetailBill() {
   currentRetailBill = null;
   retailDraftDirty = false;
   retailBillCompleted = true;
-  resetRetailForm();
+  resetRetailForm(false);
 
   retailField("regular", "date").value = nextDate;
   setRetailBillingMode(nextMode, { loadHistory: false });
@@ -2434,7 +2436,7 @@ function resetPaymentReceiptForm() {
   }
 }
 
-function resetRetailForm() {
+function resetRetailForm(refreshNumber = true) {
   const draftHasItems = collectRetailItemsFromForm(isCombinedRetailBillingPage() ? "regular" : retailBillingMode).length > 0;
   if (draftHasItems && !retailBillCompleted) {
     showToast("Save or print this bill before starting a new one");
@@ -2477,7 +2479,8 @@ function resetRetailForm() {
   retailDraftDirty = false;
   retailBillCompleted = false;
   renderRetailOfflineBanner();
-  refreshRetailBillNumber();
+  retailField("regular", "billNumber").value = "";
+  if (refreshNumber) refreshRetailBillNumber();
   scheduleRetailPreviewRender();
 }
 
@@ -2546,9 +2549,16 @@ function suggestRetailCustomers(mode = retailBillingMode) {
 
   retailCustomerSuggestTimer = setTimeout(async () => {
     try {
-      await ensureRetailPartyDirectoryLoaded();
+      const outlet = getSelectedOutletId();
+      const directory = ensureRetailPartyDirectoryLoaded();
+      const remote = optionalApiCall(`/party/search?name=${encodeURIComponent(query)}`, { results: [] });
+      const stillCurrent = () => input === retailField(mode, "customerName") &&
+        input.value.trim() === query && outlet === getSelectedOutletId();
+      await directory;
+      if (!stillCurrent()) return;
       const localMatches = getRetailPartyMatches(query);
-      const data = await optionalApiCall(`/party/search?name=${encodeURIComponent(query)}`, { results: [] });
+      const data = await remote;
+      if (!stillCurrent()) return;
       const mergedMatches = mergeRetailPartyMatches(localMatches, data.results || [], query);
       const remoteExactParty = mergedMatches.find(party => normalizeRetailPartyLookup(party.name) === normalizeRetailPartyLookup(query));
       if (!exactParty && remoteExactParty) {
@@ -2595,9 +2605,16 @@ function suggestPaymentReceiptParties() {
 
   paymentReceiptSuggestTimer = setTimeout(async () => {
     try {
-      await ensureRetailPartyDirectoryLoaded();
+      const outlet = getSelectedOutletId();
+      const directory = ensureRetailPartyDirectoryLoaded();
+      const remote = optionalApiCall(`/party/search?name=${encodeURIComponent(query)}`, { results: [] });
+      const stillCurrent = () => input === document.getElementById("paymentReceiptPartyName") &&
+        input.value.trim() === query && outlet === getSelectedOutletId();
+      await directory;
+      if (!stillCurrent()) return;
       const localMatches = getRetailPartyMatches(query);
-      const data = await optionalApiCall(`/party/search?name=${encodeURIComponent(query)}`, { results: [] });
+      const data = await remote;
+      if (!stillCurrent()) return;
       const mergedMatches = mergeRetailPartyMatches(localMatches, data.results || [], query);
       const remoteExactParty = mergedMatches.find(party => normalizeRetailPartyLookup(party.name) === normalizeRetailPartyLookup(query));
       if (!exactParty && remoteExactParty) {
@@ -2620,68 +2637,33 @@ async function hydrateRetailCustomerProfile(name, mode = retailBillingMode) {
   const query = String(name || "").trim();
   if (query.length < 2) return;
 
-  try {
-    await ensureRetailPartyDirectoryLoaded();
-    let cachedParty = getCachedPartyProfile(query);
-    if (cachedParty && !partyHasResolvedBalance(cachedParty)) {
-      cachedParty = await fetchRetailPartyProfile(query) || cachedParty;
-    }
-    if (cachedParty) {
-      const phoneInput = retailField(mode, "customerPhone");
-      const addressInput = retailField(mode, "customerAddress");
-      if (phoneInput) phoneInput.value = cachedParty.phone || "";
-      if (addressInput) addressInput.value = cachedParty.address || "";
-      storeLinkedPartyState(retailField(mode, "customerName"), phoneInput, addressInput, cachedParty);
-      setRetailPartyBalance(mode, getPartyDisplayBalance(cachedParty));
-      scheduleRetailPreviewRender();
-      return;
-    }
-
-    const party = await fetchRetailPartyProfile(query);
-    if (!party) return;
-
-    const phoneInput = retailField(mode, "customerPhone");
-    const addressInput = retailField(mode, "customerAddress");
-    if (phoneInput) phoneInput.value = party.phone || "";
-    if (addressInput) addressInput.value = party.address || "";
-    storeLinkedPartyState(retailField(mode, "customerName"), phoneInput, addressInput, party);
-    setRetailPartyBalance(mode, getPartyDisplayBalance(party));
-    scheduleRetailPreviewRender();
-  } catch (e) {
-    console.error(e);
-  }
+  const input = retailField(mode, "customerName");
+  const outlet = getSelectedOutletId();
+  const party = await fetchRetailPartyProfile(query);
+  if (!party || !input || input !== retailField(mode, "customerName") ||
+      input.value.trim() !== query || outlet !== getSelectedOutletId()) return;
+  const phoneInput = retailField(mode, "customerPhone");
+  const addressInput = retailField(mode, "customerAddress");
+  if (phoneInput) phoneInput.value = party.phone || "";
+  if (addressInput) addressInput.value = party.address || "";
+  storeLinkedPartyState(input, phoneInput, addressInput, party);
+  setRetailPartyBalance(mode, getPartyDisplayBalance(party));
+  scheduleRetailPreviewRender();
 }
 
 async function hydratePaymentReceiptPartyProfile(name) {
   const query = String(name || "").trim();
   if (query.length < 2) return;
-
-  try {
-    await ensureRetailPartyDirectoryLoaded();
-    let cachedParty = getCachedPartyProfile(query);
-    if (cachedParty && !partyHasResolvedBalance(cachedParty)) {
-      cachedParty = await fetchRetailPartyProfile(query) || cachedParty;
-    }
-    if (cachedParty) {
-      const phoneInput = document.getElementById("paymentReceiptPartyPhone");
-      if (phoneInput) phoneInput.value = cachedParty.phone || "";
-      storeLinkedPartyState(document.getElementById("paymentReceiptPartyName"), phoneInput, null, cachedParty);
-      setRetailPartyBalance("payment", getPartyPaymentBalance(cachedParty));
-      schedulePaymentReceiptPreviewRender();
-      return;
-    }
-
-    const party = await fetchRetailPartyProfile(query);
-    if (!party) return;
-
-    const phoneInput = document.getElementById("paymentReceiptPartyPhone");
-    if (phoneInput) phoneInput.value = party.phone || "";
-    storeLinkedPartyState(document.getElementById("paymentReceiptPartyName"), phoneInput, null, party);
-    setRetailPartyBalance("payment", getPartyPaymentBalance(party));
-    schedulePaymentReceiptPreviewRender();
-  } catch (e) {
-    console.error(e);
-  }
+  const input = document.getElementById("paymentReceiptPartyName");
+  const outlet = getSelectedOutletId();
+  const party = await fetchRetailPartyProfile(query);
+  if (!party || !input || input !== document.getElementById("paymentReceiptPartyName") ||
+      input.value.trim() !== query || outlet !== getSelectedOutletId()) return;
+  const phoneInput = document.getElementById("paymentReceiptPartyPhone");
+  if (phoneInput) phoneInput.value = party.phone || "";
+  storeLinkedPartyState(input, phoneInput, null, party);
+  setRetailPartyBalance("payment", getPartyPaymentBalance(party));
+  schedulePaymentReceiptPreviewRender();
 }
 
 function formatBillQuantity(quantity, unit) {

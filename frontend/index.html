@@ -8,6 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="KNP Signature">
 
+  <link rel="preconnect" href="https://stockpilot-backend-bvq9.onrender.com" crossorigin>
   <title>KNP Signature | Finance Console</title>
 
   <!-- Favicon -->
@@ -128,19 +129,19 @@
 </div>
 
 <!-- Scripts (order matters) -->
-<script src="js/api.js?v=20261226-3"></script>
-<script src="js/app.js?v=20261226-3"></script>
-<script src="js/upload.js?v=20261226-3"></script>
-<script src="js/dashboard.js?v=20261226-3"></script>
-<script src="js/ledger.js?v=20261226-3"></script>
-<script src="js/analytics.js?v=20261226-3"></script>
-<script src="js/retail.js?v=20261226-3"></script>
+<script src="js/api.js?v=20261226-4"></script>
+<script src="js/app.js?v=20261226-4"></script>
+<script src="js/upload.js?v=20261226-4"></script>
+<script src="js/dashboard.js?v=20261226-4"></script>
+<script src="js/ledger.js?v=20261226-4"></script>
+<script src="js/analytics.js?v=20261226-4"></script>
+<script src="js/retail.js?v=20261226-4"></script>
 <script src="js/daily-sheet.js?v=20261225-3"></script>
-<script src="js/reports.js?v=20261226-3"></script>
+<script src="js/reports.js?v=20261226-4"></script>
 <script>
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=20261226-3").catch(err => {
+      navigator.serviceWorker.register("./sw.js?v=20261226-4").catch(err => {
         console.warn("Service worker registration failed", err);
       });
     });

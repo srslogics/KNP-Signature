@@ -53,7 +53,8 @@ function clearCachedResponsesByPrefix(prefix, method = "GET") {
 // and verification requests must always reach the server independently.
 const pendingReads = new Map();
 async function apiCall(url, method = "GET", body = null, headers = {}, apiOptions = {}) {
-  const shareRead = apiOptions.cache === true || url.startsWith("/party/profile?");
+  const shareRead = apiOptions.cache === true || url.startsWith("/party/profile?") ||
+    url.startsWith("/party/ledger?") || url.startsWith("/retail-bills/next-number?");
   if (method !== "GET" || !shareRead || Object.keys(headers).length) {
     return requestApi(url, method, body, headers, apiOptions);
   }
@@ -103,7 +104,16 @@ async function requestApi(url, method, body, headers, apiOptions) {
         options.body = body;
       }
 
-      const res = await fetchWithRetry(BASE_URL + url, options);
+      // Bound interactive reads through body consumption, including stalled
+      // connections. Never replay writes or put a deadline on large exports.
+      const interactive = method === "GET" && (
+        (url.startsWith("/party/ledger?") && url.includes("&page_size=")) ||
+        ["/party/profile?", "/party/search?", "/retail-bills/next-number?",
+         "/retail-bills?"].some(prefix => url.startsWith(prefix))
+      );
+      const res = interactive && typeof AbortController !== "undefined"
+        ? await interactiveRead(BASE_URL + url, options)
+        : await fetchWithRetry(BASE_URL + url, options);
 
       if (res.status === 401) {
         let errorMessage = "AUTH_REQUIRED";
@@ -149,6 +159,29 @@ async function optionalApiCall(url, fallback, method = "GET", body = null, optio
   } catch (e) {
     console.warn(`Optional API unavailable: ${url}`, e);
     return fallback;
+  }
+}
+
+async function interactiveRead(url, options) {
+  options.priority = url.includes("/party/search?") ? "low" : "high";
+  const deadlines = [3200, 5000];
+  for (const [attempt, timeout] of deadlines.entries()) {
+    const last = attempt === deadlines.length - 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(url, { ...options, signal: controller.signal });
+      if (response.ok) {
+        const data = await response.json();
+        return { ok: true, status: response.status, json: async () => data };
+      }
+      if (response.status < 500 || last) return response;
+    } catch (error) {
+      if (last) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    await wait(120);
   }
 }
 

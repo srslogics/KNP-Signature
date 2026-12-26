@@ -460,6 +460,8 @@ def ensure_database_schema():
         conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS line_type VARCHAR NOT NULL DEFAULT 'STANDARD'"))
         conn.execute(text("ALTER TABLE retail_bill_items ADD COLUMN IF NOT EXISTS source_item_type VARCHAR"))
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bills_date ON retail_bills (date)")
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_bills_history ON retail_bills (outlet_id, date DESC, created_at DESC, id DESC)")
+        safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_ledger_order ON transactions (party_id, outlet_id, date, created_at, id)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_retail_bill_items_bill_id ON retail_bill_items (bill_id)")
         safe_create_index(conn, "CREATE INDEX IF NOT EXISTS idx_payment_receipts_date ON payment_receipts (date)")
         default_outlet = conn.execute(text("SELECT id FROM outlets ORDER BY created_at ASC LIMIT 1")).scalar()
@@ -608,21 +610,39 @@ def get_active_session(db: Session, token: str | None):
     return session
 
 
-def authenticated_user(db, token):
+def authenticated_user(db, token, *, include_outlets=False):
     from datetime import timezone
     if not token:
         return None
-    row = db.query(models.User, models.UserSession).join(
+    query = db.query(models.User, models.UserSession).join(
         models.UserSession, models.UserSession.user_id == models.User.id
-    ).filter(models.UserSession.token == token).first()
+    ).filter(models.UserSession.token == token)
+    if include_outlets:
+        # Fetch assignments in the same round trip as authentication. The outer
+        # join keeps a valid account with no access distinct from a bad token.
+        assigned = exists().where(and_(
+            models.UserOutletAccess.user_id == models.User.id,
+            models.UserOutletAccess.outlet_id == models.Outlet.id,
+        )).correlate(models.User, models.Outlet)
+        rows = query.add_columns(models.Outlet).outerjoin(models.Outlet, and_(
+            func.lower(models.Outlet.is_active) == "true",
+            or_(func.upper(models.User.role) == ROLE_OWNER, assigned),
+        )).order_by(models.Outlet.name).all()
+        row = rows[0] if rows else None
+    else:
+        row = query.first()
     if not row:
         return None
-    user, session = row
+    user, session = row[:2]
     if session.expires_at and session.expires_at < datetime.now(timezone.utc).replace(tzinfo=None):
         db.delete(session)
         db.commit()
         return None
-    return user if str(user.is_active or "true").lower() == "true" else None
+    if str(user.is_active or "true").lower() != "true":
+        return None
+    if include_outlets:
+        return user, [outlet for _, _, outlet in rows if outlet is not None]
+    return user
 
 
 def get_current_user(request: Request, db: Session = Depends(get_db), x_auth_token: str | None = Header(default=None)):
@@ -640,11 +660,14 @@ def require_owner(user: models.User = Depends(get_current_user)):
 
 
 def get_outlet_scope(
+    request: Request,
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
     x_outlet_id: str | None = Header(default=None, alias="X-Outlet-Id")
 ):
-    accessible_outlets = get_user_accessible_outlets(db, user)
+    accessible_outlets = getattr(request.state, "authenticated_outlets", None)
+    if accessible_outlets is None:
+        accessible_outlets = get_user_accessible_outlets(db, user)
     if not accessible_outlets:
         raise HTTPException(status_code=403, detail="No outlet access assigned")
 
@@ -706,6 +729,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    max_age=7200,
 )
 
 
@@ -718,7 +742,7 @@ PUBLIC_PATHS = {"/"}
 
 def check_request_user(token):
     with SessionLocal() as db:
-        return authenticated_user(db, token)
+        return authenticated_user(db, token, include_outlets=True)
 
 
 @app.middleware("http")
@@ -730,10 +754,10 @@ async def auth_middleware(request, call_next):
         return await call_next(request)
 
     # Synchronous SQL on the event loop stalls all other requests.
-    user = await run_in_threadpool(check_request_user, request.headers.get("X-Auth-Token"))
-    if user is None:
+    identity = await run_in_threadpool(check_request_user, request.headers.get("X-Auth-Token"))
+    if identity is None:
         return JSONResponse(status_code=401, content={"error": "Authentication required"})
-    request.state.authenticated_user = user
+    request.state.authenticated_user, request.state.authenticated_outlets = identity
     return await call_next(request)
 
 @app.get("/")
@@ -743,7 +767,7 @@ def root():
 
 @app.get("/healthz")
 def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", "revision": os.getenv("RENDER_GIT_COMMIT", "")[:12]}
 
 
 @app.head("/healthz")
@@ -1243,7 +1267,7 @@ def payment_direction_balance(balances, direction):
     return Decimal(balances.get("balance", 0))
 
 
-def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None, prepared=False, balances_only=False):
+def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None, prepared=False, balances_only=False, page_info=None):
     as_of = as_of or ledger_today()
     mode = mode or ledger_mode_for_date(as_of)
     preserve_legacy = any(txn.party_id in PENDING_PARTY_IDS for txn in txns)
@@ -1276,6 +1300,18 @@ def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None
     balances["ledger_mode"] = mode
     if balances_only:
         return balances, []
+    if page_info is not None:
+        # Compute all running balances first. Only format rows on the requested
+        # page, retaining the full period totals and last transaction date.
+        count = len(postings)
+        size = page_info["size"]
+        page = min(page_info["page"], max(0, (count - 1) // size))
+        stop = count - page * size
+        first = max(0, stop - size)
+        page_info.update(page=page, row_count=count, first_row=first + 1 if count else 0,
+                         last_row=stop, summary=build_party_summary_for_period(
+                             postings, opening_balances, balances))
+        postings = postings[first:stop]
     ledger = []
     for posting in postings:
         row = {
@@ -1327,7 +1363,7 @@ def build_party_summary_for_period(ledger, opening_balances, closing_balances):
         "payable_balance": float(closing["payable"]),
         "current_balance": float(closing_balances.get("balance", closing["net"])),
         "ledger_mode": closing_balances.get("ledger_mode", LEGACY_LEDGER),
-        "last_transaction_date": ledger[-1]["date"] if ledger else None,
+        "last_transaction_date": str(ledger[-1]["date"]) if ledger else None,
     }
 
 
@@ -1338,7 +1374,7 @@ def quick_party_totals(db, party_id, scope, as_of):
     return modern_totals(db, party_id, ids, as_of)
 
 
-def build_party_ledger_window(db: Session, query, start=None, end=None, *, party_id, scope):
+def build_party_ledger_window(db: Session, query, start=None, end=None, *, party_id, scope, page_info=None):
     as_of = end or ledger_today()
     mode = ledger_mode_for_date(as_of)
     preserve_legacy = party_id in PENDING_PARTY_IDS
@@ -1353,7 +1389,10 @@ def build_party_ledger_window(db: Session, query, start=None, end=None, *, party
         if fast_opening is not None:
             opening_balances = fast_opening
             query = query.filter(models.Transaction.date >= start)
-    txns = query.filter(models.Transaction.date <= as_of).order_by(
+    # Read-only rows need no ORM identity tracking or change history.
+    txns = query.with_entities(*models.Transaction.__table__.columns).filter(
+        models.Transaction.date <= as_of
+    ).order_by(
         models.Transaction.date, models.Transaction.created_at, models.Transaction.id
     ).all()
     txns = prepare_party_ledger_transactions(db, txns, as_of) if mode == ACCOUNT_LEDGER else [
@@ -1373,7 +1412,8 @@ def build_party_ledger_window(db: Session, query, start=None, end=None, *, party
     ledger = []
     if range_txns:
         closing_balances, ledger = build_ledger(
-            db, range_txns, opening_balances=opening_balances, mode=mode, as_of=as_of, prepared=True
+            db, range_txns, opening_balances=opening_balances, mode=mode, as_of=as_of, prepared=True,
+            page_info=page_info,
         )
 
     return opening_balances, closing_balances, range_txns, ledger, mode
@@ -4142,26 +4182,25 @@ def get_ledger_by_name(
 
     if party is None:
         party = db.query(models.Party).filter_by(id=party_id).first()
-    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end, party_id=party_id, scope=scope)
-
-    # Totals always cover the complete requested period. Page from the end
-    # while preserving chronological order and each posting's running balance.
+    paging = dict(size=page_size, page=page) if page_size is not None else None
+    opening_balances, balances, txns, ledger, mode = build_party_ledger_window(
+        db, query, start=start, end=end, party_id=party_id, scope=scope, page_info=paging)
     result = {
         "party_name": party.name if party else name,
         "total_balance": float(balances["balance"]),
         "balances": serialize_ledger_balances(balances),
-        "summary": build_party_summary_for_period(ledger, opening_balances, balances),
         "ledger_mode": mode,
         "cutover_date": str(LEDGER_CUTOVER_DATE),
         "ledger": ledger
     }
-    if page_size is not None:
-        count = len(ledger)
-        page = min(page, max(0, (count - 1) // page_size))
-        stop = count - page * page_size
-        first = max(0, stop - page_size)
-        result.update(ledger=ledger[first:stop], page=page, row_count=count,
-                      first_row=first + 1 if count else 0, last_row=stop)
+    if paging is not None:
+        if "summary" in paging:
+            paging.pop("size")
+            result.update(paging)
+        else:
+            result.update(page=0, row_count=0, first_row=0, last_row=0)
+    if "summary" not in result:
+        result["summary"] = build_party_summary_for_period(ledger, opening_balances, balances)
     return result
 
 
@@ -4952,10 +4991,13 @@ def list_retail_bills(
 ):
     page_limit = min(max(int(limit or 50), 1), 100)
     page_offset = max(int(offset or 0), 0)
-    query = db.query(models.RetailBill).order_by(
-        models.RetailBill.date.desc(),
-        models.RetailBill.created_at.desc()
-    ).filter(models.RetailBill.outlet_id == current_outlet.id)
+    bill = models.RetailBill
+    query = db.query(
+        bill.id, bill.bill_number, bill.date, bill.customer_name, bill.payment_mode,
+        bill.total_amount, bill.paid_amount, bill.outstanding_amount,
+    ).filter(bill.outlet_id == current_outlet.id).order_by(
+        bill.date.desc(), bill.created_at.desc(), bill.id.desc()
+    )
 
     if date:
         target_date = parse_input_date(date)
@@ -4977,7 +5019,7 @@ def list_retail_bills(
             models.RetailBillItem.line_type
         ).filter(
             models.RetailBillItem.bill_id.in_(bill_ids)
-        ).all()
+        ).distinct().all()
         for row in item_rows:
             current_mode = mode_map.get(row.bill_id)
             row_mode = "dressed" if str(row.line_type or "STANDARD").upper() == "DRESSED" else "regular"
