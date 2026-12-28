@@ -1,4 +1,8 @@
 import json
+import sys
+import textwrap
+import threading
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -41,7 +45,9 @@ def esc_raster_image(image_bytes: bytes, width_bytes: int, height: int) -> bytes
 
 
 def encode_line(text: str) -> bytes:
-    return text.encode("cp437", errors="replace") + b"\n"
+    clean = "".join(ch if ch.isprintable() else " " for ch in str(text))
+    lines = [clean] if len(clean) <= CHARS_PER_LINE else wrap_text(clean, CHARS_PER_LINE)
+    return ("\n".join(lines) + "\n").encode("cp437", errors="replace")
 
 
 def money(value: Any) -> str:
@@ -49,15 +55,6 @@ def money(value: Any) -> str:
         return f"{float(value or 0):.2f}"
     except Exception:
         return "0.00"
-
-
-def compact_money(value: Any) -> str:
-    try:
-        number = float(value or 0)
-    except Exception:
-        return "0.0"
-    text = f"{number:.2f}".rstrip("0")
-    return text if text.endswith(".0") or "." in text else f"{text}.0"
 
 
 def decimal3(value: Any) -> str:
@@ -83,6 +80,7 @@ def center(text: str) -> bytes:
     return esc_align("center") + encode_line(text) + esc_align("left")
 
 
+@lru_cache(maxsize=1)
 def _load_qr_image_bytes() -> bytes:
     try:
         from PIL import Image  # type: ignore
@@ -136,74 +134,33 @@ def payment_qr_block() -> bytes:
 
 
 def wrap_text(text: str, width: int):
-    text = str(text or "").strip()
-    if not text:
-        return [""]
-    words = text.split()
-    lines = []
-    current = ""
-    for word in words:
-        if not current:
-            current = word
-            continue
-        if len(current) + 1 + len(word) <= width:
-            current = f"{current} {word}"
-        else:
-            lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return lines or [""]
+    return textwrap.wrap(str(text or ""), width, break_on_hyphens=False) or [""]
 
 
-def lr(left: str, right: str, width: int = CHARS_PER_LINE) -> str:
-    left = str(left or "")
-    right = str(right or "")
-    if len(left) + len(right) + 1 <= width:
-        return left + (" " * (width - len(left) - len(right))) + right
-    available = max(1, width - len(right) - 1)
-    left = left[:available]
-    return left + " " + right.rjust(width - len(left) - 1)
+def lr(left, right, width=CHARS_PER_LINE):
+    left, right = str(left), str(right)
+    if len(left) + len(right) + 1 > width:
+        return left + " " + right
+    return left + right.rjust(width - len(left))
 
 
-def label_value(label: str, value: Any, width: int = CHARS_PER_LINE) -> str:
-    prefix = f"{label}:"
-    return lr(prefix, str(value or ""), width)
+def label_value(label, value, width=CHARS_PER_LINE):
+    return lr(f"{label}:", value, width)
 
 
-def retail_item_lines(item: dict, index: int):
-    line_type = str(item.get("line_type") or "STANDARD").upper()
-    if line_type == "DRESSED":
-        item_width, kgs_width, rate_width, amount_width = 19, 5, 6, 8
-        name_lines = wrap_text(item.get("item_name") or "", item_width)
-        lines = []
-        first = name_lines[0]
-        lines.append(
-            f"{str(index).rjust(2)} "
-            f"{first.ljust(item_width)} "
-            f"{decimal3(item.get('weight')).rjust(kgs_width)} "
-            f"{money(item.get('rate')).rjust(rate_width)} "
-            f"{money(item.get('amount')).rjust(amount_width)}"
-        )
-        for cont in name_lines[1:]:
-            lines.append(f"   {cont}")
-        return lines
-
-    item_width, nag_width, kgs_width, rate_width, amount_width = 12, 3, 6, 5, 8
-    name_lines = wrap_text(item.get("item_name") or "", item_width)
-    lines = []
-    first = name_lines[0]
-    lines.append(
-        f"{str(index).rjust(2)} "
-        f"{first.ljust(item_width)} "
-        f"{integerish(item.get('nag')).rjust(nag_width)} "
-        f"{decimal3(item.get('weight')).rjust(kgs_width)} "
-        f"{money(item.get('rate')).rjust(rate_width)} "
-        f"{money(item.get('amount')).rjust(amount_width)}"
-    )
-    for cont in name_lines[1:]:
-        lines.append(f"   {cont}")
-    return lines
+def retail_item_lines(item, index):
+    dressed = str(item.get("line_type") or "").upper() == "DRESSED"
+    label = f"{index}. {item.get('item_name') or ''}" + (" (Dressed)" if dressed else "")
+    nag = "" if dressed else integerish(item.get("nag")) + " NAG  "
+    detail = nag + decimal3(item.get("weight")) + " kg x " + money(item.get("rate"))
+    amount = money(item.get("amount"))
+    rows = wrap_text(label, CHARS_PER_LINE)
+    if len(detail) + len(amount) + 1 <= CHARS_PER_LINE:
+        rows.append(lr(detail, amount))
+    else:
+        rows.extend(wrap_text(detail, CHARS_PER_LINE))
+        rows.append(lr("Amount", amount))
+    return rows
 
 
 def build_retail_bytes(payload: dict) -> bytes:
@@ -212,8 +169,8 @@ def build_retail_bytes(payload: dict) -> bytes:
     items = bill.get("items") or []
     is_dressed_only = bool(items) and all(str(i.get("line_type") or "STANDARD").upper() == "DRESSED" for i in items)
     outstanding_amount = float(bill.get("outstanding_amount") or 0)
-    running_balance = float(bill.get("running_balance") or outstanding_amount)
-    previous_balance = max(0.0, running_balance - outstanding_amount)
+    running_balance = float(bill["running_balance"]) if bill.get("running_balance") is not None else outstanding_amount
+    previous_balance = running_balance - outstanding_amount
     invoice_type = "Credit" if outstanding_amount > 0 else "Cash"
 
     out = bytearray()
@@ -225,23 +182,20 @@ def build_retail_bytes(payload: dict) -> bytes:
             out += encode_line(str(line))
     out += esc_align("left")
     out += encode_line(hr())
-    out += center("TAX INVOICE")
+    out += center("TEST ONLY" if bill.get("bill_number") == "TEST" else "TAX INVOICE")
     out += encode_line(lr(f"Invoice No: {bill.get('bill_number') or ''}", f"Type: {invoice_type}"))
     out += encode_line(lr("Date", f"{bill.get('date') or ''} {bill.get('time') or ''}".strip()))
     out += encode_line(label_value("Cashier", bill.get("cashier_name") or "admin"))
 
     if bill.get("customer_name"):
-      out += encode_line(label_value("Customer", bill.get("customer_name")))
+        out += encode_line(label_value("Customer", bill.get("customer_name")))
     if bill.get("customer_phone"):
-      out += encode_line(label_value("Mobile No", bill.get("customer_phone")))
+        out += encode_line(label_value("Mobile No", bill.get("customer_phone")))
     if bill.get("customer_address"):
-      out += encode_line(label_value("Address", bill.get("customer_address")))
+        out += encode_line(label_value("Address", bill.get("customer_address")))
 
     out += encode_line(hr())
-    if is_dressed_only:
-        out += encode_line("Sl Item Name             KGS   Rate  Amount")
-    else:
-        out += encode_line("Sl Item Name      Nag    KGS  Rate   Amount")
+    out += encode_line(lr("Item / Weight x Rate", "Amount"))
     out += encode_line(hr())
 
     for idx, item in enumerate(items, start=1):
@@ -249,24 +203,18 @@ def build_retail_bytes(payload: dict) -> bytes:
             out += encode_line(line)
 
     out += encode_line(hr())
-    if is_dressed_only:
-        out += esc_bold(True) + encode_line(
-            lr("Total", f"{decimal3(bill.get('total_weight'))} {compact_money(bill.get('total_amount'))}".rjust(20))
-        ) + esc_bold(False)
-    else:
-        out += esc_bold(True) + encode_line(
-            f"{'Total':<15}{integerish(bill.get('total_nag')).rjust(4)} {decimal3(bill.get('total_weight')).rjust(8)} {compact_money(bill.get('total_amount')).rjust(11)}"
-        ) + esc_bold(False)
-
+    if not is_dressed_only:
+        out += encode_line(lr("Total NAG", integerish(bill.get("total_nag"))))
+    out += encode_line(lr("Total kg", decimal3(bill.get("total_weight"))))
     if float(bill.get("ice_amount") or 0) > 0:
-        out += encode_line(lr("Items Total", compact_money(bill.get("items_subtotal_amount") or bill.get("total_amount"))))
-        out += encode_line(lr("Ice Amount", compact_money(bill.get("ice_amount"))))
-        out += esc_bold(True) + encode_line(lr("Total Bill", compact_money(bill.get("total_amount")))) + esc_bold(False)
+        out += encode_line(lr("Items Total", money(bill.get("items_subtotal_amount", bill.get("total_amount")))))
+        out += encode_line(lr("Ice Amount", money(bill.get("ice_amount"))))
+    out += esc_bold(True) + encode_line(lr("Total Bill", money(bill.get("total_amount")))) + esc_bold(False)
 
     out += encode_line(hr())
-    out += encode_line(lr("Previous Balance", compact_money(previous_balance)))
-    out += encode_line(lr(f"{bill.get('payment_mode') or 'Cash'} Payment", compact_money(bill.get("paid_amount"))))
-    out += esc_bold(True) + encode_line(lr("New Balance", compact_money(running_balance))) + esc_bold(False)
+    out += encode_line(lr("Previous Balance", money(previous_balance)))
+    out += encode_line(lr(f"{bill.get('payment_mode') or 'Cash'} Payment", money(bill.get("paid_amount"))))
+    out += esc_bold(True) + encode_line(lr("New Balance", money(running_balance))) + esc_bold(False)
     if bill.get("notes"):
         out += encode_line(hr())
         for line in wrap_text(str(bill.get("notes")), CHARS_PER_LINE):
@@ -312,6 +260,8 @@ def build_payment_receipt_bytes(payload: dict) -> bytes:
     out += encode_line(lr("Direction", direction))
     out += encode_line(lr("Mode", str(receipt.get("payment_mode") or "Cash")))
     out += esc_bold(True) + encode_line(lr(amount_label, money(receipt.get("amount")))) + esc_bold(False)
+    if receipt.get("old_balance") is not None:
+        out += encode_line(lr("Old Balance", money(receipt["old_balance"])))
     out += encode_line(lr("Balance After", money(receipt.get("balance_after"))))
     if receipt.get("notes"):
         out += encode_line(hr())
@@ -337,16 +287,23 @@ def print_raw(raw_bytes: bytes, printer_name: str | None = None):
 
     handle = win32print.OpenPrinter(target_printer)
     try:
-        job = win32print.StartDocPrinter(handle, 1, ("KNP Signature Receipt", None, "RAW"))
+        win32print.StartDocPrinter(handle, 1, ("KNP Signature Receipt", None, "RAW"))
         try:
             win32print.StartPagePrinter(handle)
-            win32print.WritePrinter(handle, raw_bytes)
+            if win32print.WritePrinter(handle, raw_bytes) != len(raw_bytes):
+                raise IOError("Incomplete spooler write")
             win32print.EndPagePrinter(handle)
-        finally:
             win32print.EndDocPrinter(handle)
+        except Exception:
+            win32print.AbortPrinter(handle)
+            raise
     finally:
         win32print.ClosePrinter(handle)
     return target_printer
+
+
+ORIGIN = "https://frontend-stockpilot.onrender.com"
+PRINT_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -356,7 +313,9 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", ORIGIN)
+        if self.headers.get("Origin") == ORIGIN:
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
@@ -384,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             if self.path == "/health":
-                return self._json(200, {"status": "ok"})
+                return self._json(200, {"status": "ok", "bridge": "KNP-thermal-1", "qr": bool(_load_qr_image_bytes())})
             if self.path == "/printers":
                 import win32print  # type: ignore
                 flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
@@ -399,15 +358,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
     def do_POST(self):
+        if self.headers.get("Origin") not in (None, ORIGIN):
+            return self._json(403, {"error": "Unexpected origin"})
+        if self.headers.get_content_type() != "application/json":
+            return self._json(415, {"error": "Expected JSON"})
         try:
             content_length = int(self.headers.get("Content-Length", "0") or 0)
+            if not 0 < content_length <= 1048576:
+                raise ValueError("Invalid payload size")
             raw_body = self.rfile.read(content_length) if content_length else b"{}"
             payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return self._json(400, {"error": "Invalid JSON"})
 
         try:
-            printer_name = payload.get("printer_name")
+            if not isinstance(payload, dict) or payload.get("printer_name"):
+                raise ValueError("Use the configured Windows printer")
+            if self.path == "/print/retail" and not (payload.get("bill") or {}).get("items"):
+                raise ValueError("Missing items")
+            if self.path == "/print/payment-receipt" and not (payload.get("receipt") or {}).get("amount"):
+                raise ValueError("Missing amount")
+        except (AttributeError, ValueError) as exc:
+            return self._json(400, {"error": str(exc)})
+
+        try:
             if self.path == "/print/retail":
                 raw_bytes = build_retail_bytes(payload)
             elif self.path == "/print/payment-receipt":
@@ -415,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._json(404, {"error": "Not found"})
 
-            used_printer = print_raw(raw_bytes, printer_name)
+            with PRINT_LOCK:
+                used_printer = print_raw(raw_bytes)
             return self._json(200, {"status": "printed", "printer": used_printer})
         except Exception as exc:
             try:
@@ -426,5 +401,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"KNP Signature print bridge running on http://{HOST}:{PORT}")
+    if sys.stdout:
+        print(f"KNP Signature print bridge running on http://{HOST}:{PORT}")
     server.serve_forever()

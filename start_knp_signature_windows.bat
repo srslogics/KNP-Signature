@@ -1,56 +1,28 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-
-set "PY_SCRIPT=%~dp0print_bridge.py"
-set "LAUNCH_MODE=%~1"
-set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python312\python.exe"
-if not exist "%PYTHON_EXE%" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python313\python.exe"
-if not exist "%PYTHON_EXE%" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python311\python.exe"
-if not exist "%PYTHON_EXE%" set "PYTHON_EXE="
-
-call :wait_for_bridge
-if not errorlevel 1 goto maybe_open_app
-
-call :start_bridge
-call :wait_for_bridge
-
-:maybe_open_app
-if /I "%LAUNCH_MODE%"=="bridge-only" exit /b 0
-start "" "%~dp0frontend\index.html"
-exit /b 0
-
-:wait_for_bridge
-setlocal
+call :health
+if not errorlevel 1 goto ready
+curl.exe --noproxy "*" -fsS --max-time 2 http://127.0.0.1:9876/health >nul 2>nul
+if not errorlevel 1 goto fail
+if exist "dist\KNP Signature Print Service.exe" (
+ start "" "%~dp0dist\KNP Signature Print Service.exe"
+) else (
+ if not exist ".print-venv\Scripts\pythonw.exe" goto fail
+ start "" "%~dp0.print-venv\Scripts\pythonw.exe" "%~dp0print_bridge.py"
+)
 for /l %%i in (1,1,12) do (
-  curl -s http://127.0.0.1:9876/health >nul 2>nul
-  if not errorlevel 1 (
-    endlocal
-    exit /b 0
-  )
-  timeout /t 1 /nobreak >nul
+ timeout /t 1 /nobreak >nul
+ call :health
+ if not errorlevel 1 goto ready
 )
-endlocal
+:fail
+echo Bridge unavailable. Run 1-Setup.bat and close any old bridge using port 9876.
+if /i not "%~1"=="bridge-only" pause
 exit /b 1
-
-:start_bridge
-if defined PYTHON_EXE (
-  start "KNP Bridge" /min cmd /c ""%PYTHON_EXE%" "%PY_SCRIPT%""
-  exit /b 0
-)
-
-where py >nul 2>nul
-if not errorlevel 1 (
-  start "KNP Bridge" /min cmd /c py -3 "%PY_SCRIPT%"
-  exit /b 0
-)
-
-where python >nul 2>nul
-if not errorlevel 1 (
-  start "KNP Bridge" /min cmd /c python "%PY_SCRIPT%"
-  exit /b 0
-)
-
-echo Python was not found. Install Python 3 or build the print bridge EXE.
-pause
-exit /b 1
+:ready
+if /i not "%~1"=="bridge-only" start "" "https://frontend-stockpilot.onrender.com/"
+exit /b 0
+:health
+curl.exe --noproxy "*" -fsS --max-time 2 http://127.0.0.1:9876/health 2>nul | findstr /C:"KNP-thermal-1" >nul
+exit /b %errorlevel%

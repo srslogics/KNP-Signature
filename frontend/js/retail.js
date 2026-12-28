@@ -56,14 +56,65 @@ async function printThroughLocalBridge(path, payload) {
   const response = await fetch(`${LOCAL_PRINT_BRIDGE_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: globalThis.AbortSignal?.timeout?.(15000)
   });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || data?.error) {
-    throw new Error(data?.error || `Printer bridge failed (${response.status})`);
+  const data = await response.json();
+  if (!response.ok || data?.error || data?.status !== "printed" || !data.printer) {
+    throw new Error(data?.error || "Missing printer acknowledgement");
   }
   return data;
+}
+
+let thermalPrintBusy = false;
+
+async function printDocument(kind) {
+  if (thermalPrintBusy) return;
+  thermalPrintBusy = true;
+  const retail = kind === "retail";
+  const fieldId = retail ? "retailDate" : "paymentReceiptDate";
+  const form = document.getElementById(fieldId);
+  const outlet = getSelectedOutletId();
+  const active = () => form === document.getElementById(fieldId) && outlet === getSelectedOutletId();
+  try {
+    let doc = retail ? currentRetailBill : currentPaymentReceipt;
+    if (doc?.local_only) return showToast("Sync the pending bill first.");
+    const dirty = retail ? retailDraftDirty || !isCurrentRetailBillForActiveMode() : paymentReceiptDraftDirty;
+    if (!doc || dirty) {
+      doc = retail ? await saveRetailBill({ autoStartNext: false })
+                   : await savePaymentReceipt({ autoStartNext: false });
+    }
+    if (!doc || doc.local_only || !active()) return;
+    if (retail ? !doc.items?.length : !(Number(doc.amount) > 0)) {
+      return showToast("No saved document ready to print");
+    }
+    const unchanged = () => active() && (retail
+      ? currentRetailBill === doc && !retailDraftDirty && retailBillingMode !== "payment"
+      : currentPaymentReceipt === doc && !paymentReceiptDraftDirty && retailBillingMode === "payment");
+    if (!unchanged()) return;
+    const path = retail ? "/print/retail" : "/print/payment-receipt";
+    const payload = retail ? buildRetailBridgePayload(doc) : buildPaymentReceiptBridgePayload(doc);
+    const label = retail ? "bill " + doc.bill_number : "receipt " + doc.receipt_number;
+    let result;
+    try {
+      result = await printThroughLocalBridge(path, payload);
+    } catch (error) {
+      // A dropped response can follow a successful spool. Never retry automatically.
+      if (!unchanged()) return;
+      if (window.confirm("Printing " + label + " was not confirmed. Check the printer and queue first. Open browser print for this saved document?")) {
+        if (retail) openRetailBrowserPrintWindow(doc);
+        else openPaymentReceiptBrowserPrintWindow(doc);
+      }
+      return;
+    }
+    showToast("Sent " + label + " to " + result.printer);
+    if (unchanged()) {
+      if (retail) startNextRetailBill();
+      else startNextPaymentReceipt();
+    }
+  } finally {
+    thermalPrintBusy = false;
+  }
 }
 
 function buildRetailBridgePayload(bill) {
@@ -132,48 +183,11 @@ function openRetailBrowserPrintWindow(bill) {
       <head>
         <title>Retail Bill ${escapeHtml(bill.bill_number)}</title>
         <style>
-          @page { size: 80mm auto; margin: 0; }
-          body { margin: 0; font-family: "Courier New", monospace; background: white; color: #111; }
-          .bill { width: 76mm; margin: 0 auto; padding: 4mm 2.5mm 5mm; }
-          .thermal-bill { width: 100%; color: #111; }
-          .thermal-label, .thermal-header-mini, .thermal-rule, .thermal-note-mini { text-align: center; }
-          .thermal-label { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
-          .thermal-center { text-align: center; }
-          .thermal-center h3 { margin: 2px 0 3px; font-size: 18px; line-height: 1.1; }
-          .thermal-center p { margin: 1px 0; font-size: 11px; line-height: 1.25; }
-          .thermal-header-mini { margin-top: 4px; font-size: 10px; }
-          .thermal-header-title { font-weight: 700; letter-spacing: 0.08em; }
-          .thermal-meta-grid { margin-top: 7px; font-size: 11px; }
-          .thermal-meta-row { display: flex; justify-content: space-between; gap: 8px; margin: 1px 0; }
-          .thermal-customer { margin-top: 6px; font-size: 11px; }
-          .thermal-customer p { margin: 1px 0; }
-          .thermal-rule { margin: 2px 0 0; font-size: 10px; letter-spacing: 0; }
-          .thermal-items-table { width: 100% !important; min-width: 0 !important; max-width: 100% !important; border-collapse: collapse; table-layout: fixed; font-size: 9px; }
-          .thermal-items-table th, .thermal-items-table td { padding: 2px 0; vertical-align: top; white-space: nowrap; overflow: hidden; text-overflow: clip; }
-          .thermal-items-table th { font-weight: 700; }
-          .thermal-items-table th:nth-child(1), .thermal-items-table td:nth-child(1) { width: 6%; text-align: left; }
-          .thermal-items-table th:nth-child(2), .thermal-items-table td:nth-child(2) { width: 30%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-          .thermal-items-table th:nth-child(3), .thermal-items-table td:nth-child(3) { width: 15%; text-align: right; padding-right: 6px; }
-          .thermal-items-table th:nth-child(4), .thermal-items-table td:nth-child(4) { width: 17%; text-align: right; padding-left: 6px; padding-right: 4px; }
-          .thermal-items-table th:nth-child(5), .thermal-items-table td:nth-child(5) { width: 14%; text-align: right; }
-          .thermal-items-table th:nth-child(6), .thermal-items-table td:nth-child(6) { width: 18%; text-align: right; }
-          .thermal-items-table.thermal-items-table-dressed th:nth-child(1), .thermal-items-table.thermal-items-table-dressed td:nth-child(1) { width: 8%; }
-          .thermal-items-table.thermal-items-table-dressed th:nth-child(2), .thermal-items-table.thermal-items-table-dressed td:nth-child(2) { width: 38%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-          .thermal-items-table.thermal-items-table-dressed th:nth-child(3), .thermal-items-table.thermal-items-table-dressed td:nth-child(3) { width: 18%; text-align: right; }
-          .thermal-items-table.thermal-items-table-dressed th:nth-child(4), .thermal-items-table.thermal-items-table-dressed td:nth-child(4) { width: 16%; text-align: right; }
-          .thermal-items-table.thermal-items-table-dressed th:nth-child(5), .thermal-items-table.thermal-items-table-dressed td:nth-child(5) { width: 20%; text-align: right; }
-          .thermal-section-row td { padding-top: 5px; font-weight: 700; border-top: 1px dashed #a8adb7; }
-          .thermal-summary { margin-top: 1px; font-size: 11px; }
-          .thermal-summary p, .thermal-summary-row { display: flex; justify-content: space-between; gap: 10px; margin: 2px 0; }
-          .thermal-summary-compact { margin-bottom: 2px; }
-          .thermal-balance-summary { margin-top: 4px; }
-          .thermal-totals-table { margin-top: 1px; }
-          .thermal-total-row td { padding-top: 3px; font-size: 11px; font-weight: 700; border-top: none; }
-          .thermal-total-row td:first-child { text-align: left; }
-          .thermal-total { margin-top: 4px; padding-top: 4px; border-top: 1px dashed #666; font-weight: 700; }
-          .thermal-notes, .thermal-note-mini { margin-top: 6px; font-size: 10px; line-height: 1.25; }
-          .thermal-footer { margin-top: 10px; text-align: center; font-size: 11px; }
-          .thermal-footer p { margin: 1px 0; }
+          ${getThermalReceiptShareStyles()}
+          @page { margin: 0; }
+          .bill { width: 72mm; max-width: 100%; margin: 0 auto; }
+          .bill .thermal-bill { box-sizing: border-box; width: 100%; padding: 2mm 0 4mm; overflow-wrap: anywhere; }
+          .thermal-items-table tr, .thermal-payment-qr { break-inside: avoid; }
         </style>
       </head>
       <body>
@@ -203,10 +217,11 @@ function openPaymentReceiptBrowserPrintWindow(receipt) {
       <head>
         <title>Payment Receipt ${escapeHtml(receipt.receipt_number)}</title>
         <style>
-          @page { size: 80mm auto; margin: 0; }
-          body { margin: 0; font-family: "Courier New", monospace; background: white; color: #111; }
-          .bill { width: 76mm; margin: 0 auto; padding: 4mm 2.5mm 5mm; }
-          .thermal-section-row td { padding-top: 5px; font-weight: 700; border-top: 1px dashed #a8adb7; }
+          ${getThermalReceiptShareStyles()}
+          @page { margin: 0; }
+          .bill { width: 72mm; max-width: 100%; margin: 0 auto; }
+          .bill .thermal-bill { box-sizing: border-box; width: 100%; padding: 2mm 0 4mm; overflow-wrap: anywhere; }
+          .thermal-items-table tr, .thermal-payment-qr { break-inside: avoid; }
         </style>
       </head>
       <body>
@@ -2173,36 +2188,8 @@ function startNextRetailBill() {
   scheduleRetailPreviewRender();
 }
 
-async function printCurrentRetailBill() {
-  if (currentRetailBill?.local_only) return showToast("Sync the pending bill first.");
-  let bill = currentRetailBill;
-
-  if (!bill || retailDraftDirty || !isCurrentRetailBillForActiveMode()) {
-    bill = await saveRetailBill({ autoStartNext: false });
-  }
-
-  if (!bill || !(bill.items || []).length) {
-    if (bill) showToast("No bill ready to print");
-    return;
-  }
-
-  let printedViaBridge = false;
-  try {
-    await printThroughLocalBridge("/print/retail", buildRetailBridgePayload(bill));
-    printedViaBridge = true;
-    showToast(`Printed bill ${bill.bill_number}`);
-  } catch (e) {
-    console.error("Local retail print bridge failed", e);
-    showToast("Local print bridge unavailable. Using browser print.");
-    printedViaBridge = openRetailBrowserPrintWindow(bill);
-  }
-
-  currentRetailBill = bill;
-  retailDraftDirty = false;
-  retailBillCompleted = true;
-  if (printedViaBridge) {
-    startNextRetailBill();
-  }
+function printCurrentRetailBill() {
+  return printDocument("retail");
 }
 
 function getRetailBillShareText(bill) {
@@ -2237,7 +2224,7 @@ function getRetailBillShareText(bill) {
   const receiptOutstanding = bill.customer_name
     ? Number((bill.party_balance ?? bill.outstanding_amount) || 0)
     : Number(bill.outstanding_amount || 0);
-  const previousBalance = Math.max(0, receiptOutstanding - Number(bill.outstanding_amount || 0));
+  const previousBalance = receiptOutstanding - Number(bill.outstanding_amount || 0);
   lines.push(`Old Balance: Rs ${formatBillMoney(previousBalance)}`);
   lines.push(`Total NAG: ${formatBillNag(bill.total_nag || bill.total_quantity || 0)}`);
   lines.push(`Total KGS: ${Number(bill.total_weight || 0).toFixed(3)}`);
@@ -2332,34 +2319,8 @@ async function sendCurrentRetailBill() {
   }
 }
 
-async function printCurrentPaymentReceipt() {
-  let receipt = currentPaymentReceipt;
-  if (!receipt || paymentReceiptDraftDirty) {
-    receipt = await savePaymentReceipt({ autoStartNext: false });
-  }
-
-  if (!receipt || Number(receipt.amount || 0) <= 0) {
-    showToast("No payment receipt ready to print");
-    return;
-  }
-
-  let printedViaBridge = false;
-  try {
-    await printThroughLocalBridge("/print/payment-receipt", buildPaymentReceiptBridgePayload(receipt));
-    printedViaBridge = true;
-    showToast(`Printed receipt ${receipt.receipt_number}`);
-  } catch (e) {
-    console.error("Local payment receipt print bridge failed", e);
-    showToast("Local print bridge unavailable. Using browser print.");
-    printedViaBridge = openPaymentReceiptBrowserPrintWindow(receipt);
-  }
-
-  currentPaymentReceipt = receipt;
-  paymentReceiptDraftDirty = false;
-  paymentReceiptCompleted = true;
-  if (printedViaBridge) {
-    startNextPaymentReceipt();
-  }
+function printCurrentPaymentReceipt() {
+  return printDocument("payment");
 }
 
 function getPaymentReceiptShareText(receipt) {
@@ -2705,7 +2666,7 @@ function getThermalReceiptShareStyles() {
     .thermal-total-row td:first-child { text-align: left; }
     .thermal-rule { margin: 2px 0 0; font-size: 10px; line-height: 1; color: #5f6b7a; text-align: center; }
     .thermal-items-table { width: 100%; min-width: 0; max-width: 100%; table-layout: fixed; border-collapse: collapse; }
-    .thermal-items-table th, .thermal-items-table td { padding: 2px 0; border-bottom: none; font-size: 9px; white-space: nowrap; overflow: hidden; text-overflow: clip; }
+    .thermal-items-table th, .thermal-items-table td { padding: 2px 0; border-bottom: none; font-size: 9px; white-space: normal; overflow-wrap: anywhere; }
     .thermal-items-table th:nth-child(1), .thermal-items-table td:nth-child(1) { width: 6%; text-align: left; }
     .thermal-items-table th:nth-child(2), .thermal-items-table td:nth-child(2) { width: 30%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
     .thermal-items-table th:nth-child(3), .thermal-items-table td:nth-child(3),
@@ -2827,7 +2788,7 @@ function getRetailReceiptMarkup(bill) {
   const receiptOutstanding = bill.customer_name
     ? Number((bill.party_balance ?? bill.outstanding_amount) || 0)
     : Number(bill.outstanding_amount || 0);
-  const previousBalance = Math.max(0, receiptOutstanding - Number(bill.outstanding_amount || 0));
+  const previousBalance = receiptOutstanding - Number(bill.outstanding_amount || 0);
   const invoiceType = Number(bill.outstanding_amount || 0) > 0 ? "Credit" : "Cash";
   const invoiceDateTime = `${formatDisplayDate(bill.date)} ${escapeHtml(bill.time || new Date().toLocaleTimeString("en-GB"))}`;
 

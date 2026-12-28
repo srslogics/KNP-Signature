@@ -2032,9 +2032,8 @@ input[type="file"] {
   padding: 2px 0;
   border-bottom: none;
   font-size: 9px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .thermal-items-table th:nth-child(1),

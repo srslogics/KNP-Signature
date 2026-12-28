@@ -19,14 +19,13 @@ if not exist "%TARGET_BAT%" (
   exit /b 1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%STARTUP_SHORTCUT%'); $shortcut.TargetPath = '%TARGET_BAT%'; $shortcut.Arguments = 'bridge-only'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.WindowStyle = 7; $shortcut.Save()"
+powershell -NoProfile -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut($env:STARTUP_SHORTCUT); $shortcut.TargetPath = $env:TARGET_BAT; $shortcut.Arguments = 'bridge-only'; $shortcut.WorkingDirectory = (Get-Location).Path; $shortcut.WindowStyle = 7; $shortcut.Save()"
 if errorlevel 1 (
   echo Unable to create the Windows Startup shortcut.
   pause
   exit /b 1
 )
 
-if exist "%STARTUP_DIR%\KNP Signature.vbs" del /q "%STARTUP_DIR%\KNP Signature.vbs"
 
 echo.
 echo KNP Signature auto-start has been installed.

@@ -1,117 +1,23 @@
-## Local ESC/POS Print Bridge for TVS RP-3200 Lite
+# KNP thermal printer setup
 
-This bridge prints receipts directly to the Windows printer using raw ESC/POS commands.
-It is meant to feel like part of the same software.
+For the TVS RP-3200 Lite, 80 mm ESC/POS, Windows 10 or 11 x64.
 
-### 1. Install the Python dependency on the Windows machine
+## Install once on the billing PC
 
-```bash
-pip install -r print_bridge_requirements.txt
-```
+1. Extract the Windows kit or the main repository into a permanent local folder such as `C:\KNP-Print`. Close any old KNP bridge and remove duplicate startup shortcuts. An older EXE in `dist` takes priority over Python, so use a fresh folder for an upgrade.
+2. Install 64-bit Python 3.13 with the Python launcher. Check `py -3.13 --version` in Command Prompt. Install the manufacturer's Windows driver separately.
+3. Load paper and make the TVS the Windows default printer. Turn off “Let Windows manage my default printer”. Verify the driver, port and paper size with a Windows test page. The bridge sends RAW jobs to the default queue. Check that it is the thermal printer before every test.
+4. Run `1-Setup.bat`. It creates a separate `.print-venv` and installs pywin32 and Pillow. The offline kit includes Windows wheels. A repository checkout downloads them with pip unless both wheels are in the wheels folder.
+5. Run `2-Test-Print.bat`. Check the printer name and type PRINT to send one test slip. This test never calls the billing server. Expect regular 200.00, dressed 50.00, total 250.00, new balance 0.00, a QR and one cut. The payment QR is real. Verify the recipient with the owner without paying.
+6. Run `start_knp_signature_windows.bat` to open [KNP](https://frontend-stockpilot.onrender.com/). Allow local network access for that site if prompted. Open a saved bill and reprint it without editing. Verify the details on paper. Historical reprints may use the current party balance.
+7. After a successful test, run `install_knp_signature_startup.bat` once. Sign out and back in and check the bridge. To undo startup, remove “KNP Signature Print Bridge.lnk” from `shell:startup`.
 
-## Better option: build a Windows EXE
+## Optional EXE
 
-On the Windows machine, run:
+Run `build_print_bridge_exe.bat` after setup with internet access. It packages the QR and dependencies into `dist\KNP Signature Print Service.exe`. Stop the running bridge before switching versions. The launcher prefers this EXE and otherwise uses the isolated Python installation. The VBS launcher is optional.
 
-```text
-build_print_bridge_exe.bat
-```
+## Troubleshooting
 
-This creates:
-
-```text
-dist\KNP Signature Print Service.exe
-```
-
-That EXE can be used instead of directly running `python print_bridge.py`.
-
-### 2. Start the local bridge
-
-Run this on the Windows machine that is connected to the TVS printer:
-
-```bash
-python print_bridge.py
-```
-
-or run the built EXE:
-
-```text
-dist\KNP Signature Print Service.exe
-```
-
-It starts on:
-
-```text
-http://127.0.0.1:9876
-```
-
-### Easier Windows start
-
-You can use:
-
-```text
-start_knp_signature_windows.bat
-```
-
-That does two things:
-
-- starts the local print bridge in the background
-- opens the frontend
-
-If the EXE exists, the launcher uses the EXE automatically.
-If not, it falls back to a background Python launch:
-
-- `pythonw print_bridge.py` when available
-- otherwise `py -3 print_bridge.py`
-
-The launcher also waits briefly for `http://127.0.0.1:9876/health` before opening the app, so the client does not need to manually start `print_bridge.py` in a terminal.
-
-### One-time automatic startup setup
-
-Run this once on the Windows machine:
-
-```text
-install_knp_signature_startup.bat
-```
-
-That installs a hidden startup launcher into the Windows Startup folder.
-
-After that:
-
-- when the PC starts, the print bridge starts automatically
-- the client does not need to manually run the helper every time
-- he can simply open the software and print
-
-If you want to use the EXE version in Startup later, replace the startup target with the built EXE.
-You do not need to manually change anything if you keep using `start_knp_signature_windows.bat`, because it auto-detects the EXE.
-
-### 3. Make sure the TVS printer is set as the Windows default printer
-
-The bridge prints to the default Windows printer unless a printer name is added later.
-
-### 4. Use Print Bill / Print Payment Receipt in the app
-
-The frontend now tries the local print bridge first.
-
-- If the bridge is running, it sends the receipt directly as raw ESC/POS.
-- If the bridge is not running, it falls back to browser print.
-
-### 5. Optional test
-
-Open in a browser on the Windows machine:
-
-```text
-http://127.0.0.1:9876/health
-```
-
-You should see:
-
-```json
-{"status":"ok"}
-```
-
-To list installed printers:
-
-```text
-http://127.0.0.1:9876/printers
-```
+- Open [health](http://127.0.0.1:9876/health) on the billing PC. Expect bridge KNP-thermal-1 and qr true. Check [printers](http://127.0.0.1:9876/printers) for the default queue. Service health alone cannot confirm paper output.
+- If printing is unconfirmed, check the paper and queue before selecting browser print. A lost response can follow a successful job. The saved document stays available if you decline. Allow pop-ups for KNP if needed. Choose 80 mm paper and disable browser headers and footers.
+- Check power, thermal paper orientation, paused jobs, printer driver, port and default printer. Use the hosted site on the same PC. Keep port 9876 local. The raw text path uses CP437 and may replace unsupported characters with question marks.
