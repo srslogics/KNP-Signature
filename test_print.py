@@ -14,7 +14,7 @@ def request(path, body=None):
 
 def main():
     health = request("/health")
-    if health.get("bridge") != "KNP-thermal-1" or not health.get("qr"):
+    if health.get("bridge") != "KNP-thermal-2" or not health.get("qr"):
         raise RuntimeError("Wrong bridge version or QR missing")
     name = request("/printers")["default_printer"]
     print("Windows default printer:", name)

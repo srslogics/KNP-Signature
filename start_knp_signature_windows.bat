@@ -24,5 +24,5 @@ exit /b 1
 if /i not "%~1"=="bridge-only" start "" "https://frontend-stockpilot.onrender.com/"
 exit /b 0
 :health
-curl.exe --noproxy "*" -fsS --max-time 2 http://127.0.0.1:9876/health 2>nul | findstr /C:"KNP-thermal-1" >nul
+curl.exe --noproxy "*" -fsS --max-time 2 http://127.0.0.1:9876/health 2>nul | findstr /C:"KNP-thermal-2" >nul
 exit /b %errorlevel%

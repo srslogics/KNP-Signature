@@ -34,7 +34,12 @@ test("double click queues one bill and preserves a real zero",async()=>{
   await Promise.all([app.printCurrentRetailBill(),app.printCurrentRetailBill()]);
   assert.equal(calls,1);
   assert.deepEqual(events,["Sent bill 17 to TVS","next bill"]);
-  assert.match(vm.runInContext("getRetailReceiptMarkup(currentRetailBill)",app),/Old Balance<\/span><strong>-100.00/);
+  const markup = vm.runInContext("getRetailReceiptMarkup(currentRetailBill)",app);
+  assert.doesNotMatch(markup,/Cash Payment/);
+  assert.match(vm.runInContext('getRetailReceiptMarkup({...currentRetailBill, payment_mode:"UPI"})',app), /UPI Payment/);
+  assert.match(markup,/NAG<.*KGS<.*RATE<.*AMOUNT</);
+  assert.ok(markup.indexOf("Visit Again") < markup.indexOf("Payment QR"));
+  assert.match(markup,/Old Balance<\/span><strong>-100.00/);
 });
 
 test("unconfirmed queue requires a decision and leaves saved bill in place",async()=>{

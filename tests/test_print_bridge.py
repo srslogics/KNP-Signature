@@ -75,7 +75,7 @@ def test_large_lines_and_customer_advance(monkeypatch, kind):
     assert result.startswith(bridge.esc_init()) and result.endswith(bridge.esc_cut())
     assert result.count(bridge.esc_cut()) == 1
     assert re.search(rb"Previous Balance +-100\.00", result)
-    assert re.search(rb"New Balance +0\.00", result)
+    assert re.search(rb"Outstanding balance +0\.00", result)
     assert b"285377.63" in result and b"285387.63" in result
     clean = re.sub(rb"\x1b[Ea].|\x1d!.|\x1b@|\x1dV\x00", b"", result)
     assert max(map(len, clean.splitlines())) <= 42
@@ -87,3 +87,18 @@ def test_receipt_balances(direction, label):
         "direction": direction, "amount": 200, "old_balance": 700, "balance_after": 500}})
     assert label in data and b"700.00" in data and b"500.00" in data and b"200.00" in data
     assert data.endswith(bridge.esc_cut())
+
+
+def test_invoice_style_separates_nag_and_kg_and_keeps_paise(monkeypatch):
+    monkeypatch.setattr(bridge, "payment_qr_block", lambda: b"QR-IMAGE")
+    paper = bridge.build_retail_bytes({"bill": {
+        "date": "2026-12-28", "time": "16:09:23", "bill_number": "13",
+        "items": [dict(item_name="CB", nag=2, weight=2.65, rate=190, amount=503.5)],
+        "total_nag": 2, "total_weight": 2.65, "total_amount": 503.5, "paid_amount": 503.5}})
+    assert b"28-12-2026" in paper and b"16:09:23" in paper
+    assert re.search(rb"SL +ITEM +NAG +KGS +RATE +AMOUNT", paper)
+    assert re.search(rb"1 +CB +2 +2\.650 +190\.00 +503\.50", paper)
+    assert re.search(rb"TOTAL +503\.50", paper)
+    assert b"Cash Payment" not in paper
+    assert b"UPI Payment" in bridge.build_retail_bytes({"bill": {"payment_mode": "UPI", "items": []}})
+    assert paper.index(b"Visit Again") < paper.index(b"QR-IMAGE")

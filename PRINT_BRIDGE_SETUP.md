@@ -18,6 +18,6 @@ Run `build_print_bridge_exe.bat` after setup with internet access. It packages t
 
 ## Troubleshooting
 
-- Open [health](http://127.0.0.1:9876/health) on the billing PC. Expect bridge KNP-thermal-1 and qr true. Check [printers](http://127.0.0.1:9876/printers) for the default queue. Service health alone cannot confirm paper output.
+- Open [health](http://127.0.0.1:9876/health) on the billing PC. Expect bridge KNP-thermal-2 and qr true. Check [printers](http://127.0.0.1:9876/printers) for the default queue. Service health alone cannot confirm paper output.
 - If printing is unconfirmed, check the paper and queue before selecting browser print. A lost response can follow a successful job. The saved document stays available if you decline. Allow pop-ups for KNP if needed. Choose 80 mm paper and disable browser headers and footers.
 - Check power, thermal paper orientation, paused jobs, printer driver, port and default printer. Use the hosted site on the same PC. Keep port 9876 local. The raw text path uses CP437 and may replace unsupported characters with question marks.

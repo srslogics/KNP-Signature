@@ -2784,158 +2784,65 @@ function downloadFile(file) {
 }
 
 function getRetailReceiptMarkup(bill) {
-  const isDressedOnlyBill = (bill.items || []).length > 0 && (bill.items || []).every(item => (item.line_type || "STANDARD").toUpperCase() === "DRESSED");
-  const receiptOutstanding = bill.customer_name
-    ? Number((bill.party_balance ?? bill.outstanding_amount) || 0)
-    : Number(bill.outstanding_amount || 0);
-  const previousBalance = receiptOutstanding - Number(bill.outstanding_amount || 0);
-  const invoiceType = Number(bill.outstanding_amount || 0) > 0 ? "Credit" : "Cash";
-  const invoiceDateTime = `${formatDisplayDate(bill.date)} ${escapeHtml(bill.time || new Date().toLocaleTimeString("en-GB"))}`;
-
-  const renderReceiptRows = (items, sectionLabel, startIndex) => {
-    if (!items.length) return "";
-    const rows = items.map((item, index) => {
-      const lineType = (item.line_type || "STANDARD").toUpperCase();
-      const quantityText = lineType === "DRESSED" ? "" : formatBillNag(item.nag || item.quantity || 0);
-      const kgsText = Number(item.weight || 0).toFixed(3);
-      const rateText = formatBillRate(item.rate);
-      if (isDressedOnlyBill) {
-        return `
-          <tr>
-            <td>${startIndex + index + 1}</td>
-            <td>${escapeHtml(item.item_name)}</td>
-            <td>${kgsText}</td>
-            <td>${rateText}</td>
-            <td>${formatBillMoney(item.amount)}</td>
-          </tr>
-        `;
-      }
-      return `
-        <tr>
-          <td>${startIndex + index + 1}</td>
-          <td>${escapeHtml(item.item_name)}</td>
-          <td>${escapeHtml(quantityText)}</td>
-          <td>${kgsText}</td>
-          <td>${rateText}</td>
-          <td>${formatBillMoney(item.amount)}</td>
-        </tr>
-      `;
-    }).join("");
-    return `<tr class="thermal-section-row"><td colspan="6">${sectionLabel}</td></tr>${rows}`;
-  };
-
-  const regularItems = (bill.items || []).filter(item => (item.line_type || "STANDARD").toUpperCase() !== "DRESSED");
-  const dressedItems = (bill.items || []).filter(item => (item.line_type || "STANDARD").toUpperCase() === "DRESSED");
-  const itemsHtml = `
-    ${renderReceiptRows(regularItems, "Regular Chicken", 0)}
-    ${renderReceiptRows(dressedItems, "Dressed Chicken", regularItems.length)}
-  `;
-
-  const customerBlock = (bill.customer_name || bill.customer_phone || bill.customer_address) ? `
-    <div class="thermal-customer">
-      ${bill.customer_name ? `<p><strong>Customer</strong>: ${escapeHtml(bill.customer_name)}</p>` : ""}
-      ${bill.customer_phone ? `<p><strong>Mobile No</strong>: ${escapeHtml(bill.customer_phone)}</p>` : ""}
-      ${bill.customer_address ? `<p><strong>Address</strong>: ${escapeHtml(bill.customer_address)}</p>` : ""}
+  const items = bill.items || [];
+  const balance = Number(bill.party_balance ?? bill.outstanding_amount ?? 0);
+  const previous = balance - Number(bill.outstanding_amount || 0);
+  const date = String(bill.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$3-$2-$1");
+  const time = bill.time || new Date().toLocaleTimeString("en-GB");
+  const shop = RETAIL_SHOP_PROFILE;
+  const dressed = item => String(item.line_type || "").toUpperCase() === "DRESSED";
+  const meta = (label, value) => `<div class="slip-meta"><span>${label}</span><span>: ${escapeHtml(value)}</span></div>`;
+  const line = (label, amount, cls = "") => `<div class="slip-line ${cls}"><span>${escapeHtml(label)}</span><strong>${formatBillMoney(amount)}</strong></div>`;
+  const row = cells => `<div class="slip-row">${cells.map(cell => `<span>${escapeHtml(String(cell))}</span>`).join("")}</div>`;
+  return `<div class="thermal-bill knp-slip">
+    <style>.thermal-bill.knp-slip { color: #111; font: 12px/1.35 "Courier New", monospace; overflow-wrap: anywhere; }
+.knp-slip .slip-head, .knp-slip .slip-end { text-align: center; padding: 5px 0; }
+.knp-slip .slip-head b { display: block; font-size: 21px; line-height: 1.1; }
+.knp-slip .slip-head strong { font-size: 17px; }
+.knp-slip .slip-meta { display: grid; grid-template-columns: 14ch 1fr; }
+.knp-slip .slip-time, .knp-slip .slip-line { display: flex; justify-content: space-between; flex-wrap: wrap; }
+.knp-slip .slip-time { font-size: 11px; }
+.knp-slip .slip-row { display: grid; grid-template-columns: 6% 24% 10% 20% 17% 23%; font-size: 10px; text-align: right; padding: 3px 0; break-inside: avoid; }
+.knp-slip .slip-row span:nth-child(-n+2) { text-align: left; }
+.knp-slip .slip-line { padding: 4px 0; }
+.knp-slip .slip-count { border-top: 1px dashed; margin-top: 3px; }
+.knp-slip .slip-rule { margin: 5px 0; border-block: 3px double; font-weight: bold; }
+.knp-slip .slip-total { font-size: 21px; }
+.knp-slip .slip-end { margin-top: 5px; border-top: 3px double; font-size: 14px; }
+</style>
+    <div class="slip-head">INVOICE
+      <b>${escapeHtml(shop.name.toUpperCase().replace(/^NP /, "N P "))}</b>
+      <div>${escapeHtml(shop.address)}</div>
+      <strong>${escapeHtml(shop.phone.replace(/ /g, ""))}</strong>
     </div>
-  ` : "";
-
-  return `
-    <div class="thermal-bill">
-      <div class="thermal-center">
-        <h3>${escapeHtml(RETAIL_SHOP_PROFILE.name)}</h3>
-        <p>${escapeHtml(RETAIL_SHOP_PROFILE.proprietor)}</p>
-        <p>${escapeHtml(RETAIL_SHOP_PROFILE.address)}</p>
-        <p>Mob. ${escapeHtml(RETAIL_SHOP_PROFILE.phone)}</p>
-      </div>
-      <div class="thermal-rule">----------------------------------------------</div>
-      <div class="thermal-header-mini thermal-header-title">TAX INVOICE</div>
-
-      <div class="thermal-meta-grid">
-        <div class="thermal-meta-row"><span><strong>Invoice No</strong>: ${escapeHtml(bill.bill_number)}</span><span><strong>Type</strong>: ${invoiceType}</span></div>
-        <div class="thermal-meta-row"><span><strong>Date</strong>: ${invoiceDateTime}</span><span></span></div>
-        <div class="thermal-meta-row"><span>Cashier</span><span>${escapeHtml(bill.cashier_name || "admin")}</span></div>
-      </div>
-
-      ${customerBlock}
-
-      <div class="thermal-rule">----------------------------------------------</div>
-      <table class="thermal-items-table${isDressedOnlyBill ? " thermal-items-table-dressed" : ""}">
-        <thead>
-          <tr>
-            ${isDressedOnlyBill
-              ? `
-                <th>Sl</th>
-                <th>Item Name</th>
-                <th>KGS</th>
-                <th>Rate</th>
-                <th>Amount</th>
-              `
-              : `
-                <th>Sl</th>
-                <th>Item Name</th>
-                <th>NAG</th>
-                <th>KGS</th>
-                <th>Rate</th>
-                <th>Amount</th>
-              `}
-          </tr>
-        </thead>
-        <tbody>${itemsHtml}</tbody>
-      </table>
-      <table class="thermal-items-table thermal-totals-table${isDressedOnlyBill ? " thermal-items-table-dressed" : ""}">
-        <tbody>
-          ${isDressedOnlyBill
-            ? `
-              <tr class="thermal-total-row">
-                <td></td>
-                <td><strong>Total</strong></td>
-                <td><strong>${Number(bill.total_weight || 0).toFixed(3)}</strong></td>
-                <td></td>
-                <td><strong>${formatBillMoney(bill.total_amount)}</strong></td>
-              </tr>
-            `
-            : `
-              <tr class="thermal-total-row">
-                <td></td>
-                <td><strong>Total</strong></td>
-                <td><strong>${formatBillNag(bill.total_nag || bill.total_quantity || 0)}</strong></td>
-                <td><strong>${Number(bill.total_weight || 0).toFixed(3)}</strong></td>
-                <td></td>
-                <td><strong>${formatBillMoney(bill.total_amount)}</strong></td>
-              </tr>
-            `}
-        </tbody>
-      </table>
-      <div class="thermal-summary${Number(bill.ice_amount || 0) <= 0 ? " thermal-summary-compact" : ""}">
-        <p><span>Subtotal</span><strong>${formatBillMoney(bill.items_subtotal_amount ?? (Number(bill.total_amount || 0) - Number(bill.ice_amount || 0)))}</strong></p>
-        ${Number(bill.ice_amount || 0) > 0 ? `<p><span>Items Total</span><strong>${formatBillMoney(bill.items_subtotal_amount ?? (Number(bill.total_amount || 0) - Number(bill.ice_amount || 0)))}</strong></p>` : ""}
-        ${Number(bill.ice_amount || 0) > 0 ? `<p><span>Ice Amount</span><strong>${formatBillMoney(bill.ice_amount)}</strong></p>` : ""}
-        <p class="thermal-total"><span>Total</span><strong>${formatBillMoney(bill.total_amount)}</strong></p>
-      </div>
-      <div class="thermal-rule">----------------------------------------------</div>
-      <div class="thermal-summary thermal-balance-summary">
-        <p><span>Old Balance</span><strong>${formatBillMoney(previousBalance)}</strong></p>
-        <p><span>${escapeHtml(bill.payment_mode || "Cash")} Payment</span><strong>${formatBillMoney(bill.paid_amount)}</strong></p>
-        <p><span>Active Balance</span><strong>${formatBillMoney(receiptOutstanding)}</strong></p>
-      </div>
-
-      ${bill.requires_customer && !bill.customer_name ? `<div class="thermal-notes">Known customer name is required when this bill has credit outstanding.</div>` : ""}
-      ${bill.notes ? `<div class="thermal-notes">${escapeHtml(bill.notes)}</div>` : ""}
-      <div class="thermal-payment-qr">
-        <strong>${escapeHtml(RETAIL_PAYMENT_QR_VIEW.label)}</strong>
-        <div class="thermal-payment-qr-frame">
-          <img src="${escapeHtml(RETAIL_PAYMENT_QR_VIEW.imageSrc)}" alt="Payment QR">
-        </div>
-        <p class="thermal-payment-qr-id">${escapeHtml(RETAIL_PAYMENT_QR_VIEW.upiId)}</p>
-      </div>
-
-      <div class="thermal-footer">
-        <p>Created By: ${escapeHtml(bill.cashier_name || "admin")}</p>
-        <p>Thank You</p>
-        <p>Visit Again</p>
-      </div>
+    ${meta("Bill no", bill.bill_number || "Draft")}
+    <div class="slip-time">${meta("Date", date)}<span>Time : ${escapeHtml(time)}</span></div>
+    ${meta("Cashier", bill.cashier_name || "admin")}
+    ${meta("Customer Name", bill.customer_name || "Walk-in")}
+    ${bill.customer_phone ? meta("Phone", bill.customer_phone) : ""}
+    ${bill.customer_address ? meta("Customer Add", bill.customer_address) : ""}
+    <div class="slip-rule">${row(["SL","ITEM","NAG","KGS","RATE","AMOUNT"])}</div>
+    ${items.map((item, index) => row([index + 1, item.item_name + (dressed(item) ? " (Dressed)" : ""),
+      dressed(item) ? "" : formatBillNag(item.nag ?? item.quantity), Number(item.weight || 0).toFixed(3),
+      formatBillRate(item.rate), formatBillMoney(item.amount)])).join("")}
+    <div class="slip-line slip-count"><span>Items: ${items.length}</span>
+      ${items.some(item => !dressed(item)) ? `<span>NAG: ${formatBillNag(bill.total_nag ?? bill.total_quantity)}</span>` : ""}
+      <span>KGS: ${Number(bill.total_weight || 0).toFixed(3)}</span>
     </div>
-  `;
+    ${Number(bill.ice_amount) > 0 ? line("Items Total", bill.items_subtotal_amount ?? (bill.total_amount - bill.ice_amount)) + line("Ice Amount", bill.ice_amount) : ""}
+    ${line("TOTAL", bill.total_amount, "slip-rule slip-total")}
+    ${String(bill.payment_mode || "Cash").trim().toLowerCase() === "cash" ? "" : line(bill.payment_mode + " Payment", bill.paid_amount)}
+    ${line("Old Balance", previous, "slip-count")}
+    ${line("Outstanding balance", balance)}
+    ${bill.requires_customer && !bill.customer_name ? '<div>Known customer name is required when this bill has credit outstanding.</div>' : ""}
+    ${bill.notes ? `<div>${escapeHtml(bill.notes)}</div>` : ""}
+    <div class="slip-end">Thank You<br>Visit Again</div>
+    <div class="thermal-payment-qr">
+      <strong>${escapeHtml(RETAIL_PAYMENT_QR_VIEW.label)}</strong>
+      <div class="thermal-payment-qr-frame"><img src="${escapeHtml(RETAIL_PAYMENT_QR_VIEW.imageSrc)}" alt="Payment QR"></div>
+      <p class="thermal-payment-qr-id">${escapeHtml(RETAIL_PAYMENT_QR_VIEW.upiId)}</p>
+    </div>
+  </div>`;
 }
 
 function getPaymentReceiptMarkup(receipt) {

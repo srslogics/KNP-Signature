@@ -144,23 +144,27 @@ def lr(left, right, width=CHARS_PER_LINE):
     return left + right.rjust(width - len(left))
 
 
-def label_value(label, value, width=CHARS_PER_LINE):
-    return lr(f"{label}:", value, width)
+def invoice_columns(number, name, nag, kg, rate, amount):
+    # 37 printable cells plus five spaces on the 42-column roll.
+    return f"{number:<2} {name:<8} {nag:>3} {kg:>7} {rate:>7} {amount:>10}"
 
 
 def retail_item_lines(item, index):
     dressed = str(item.get("line_type") or "").upper() == "DRESSED"
-    label = f"{index}. {item.get('item_name') or ''}" + (" (Dressed)" if dressed else "")
-    nag = "" if dressed else integerish(item.get("nag")) + " NAG  "
-    detail = nag + decimal3(item.get("weight")) + " kg x " + money(item.get("rate"))
-    amount = money(item.get("amount"))
-    rows = wrap_text(label, CHARS_PER_LINE)
-    if len(detail) + len(amount) + 1 <= CHARS_PER_LINE:
-        rows.append(lr(detail, amount))
-    else:
-        rows.extend(wrap_text(detail, CHARS_PER_LINE))
-        rows.append(lr("Amount", amount))
-    return rows
+    label = (item.get("item_name") or "") + (" (Dressed)" if dressed else "")
+    nag = "" if dressed else integerish(item.get("nag"))
+    kg, rate, amount = decimal3(item.get("weight")), money(item.get("rate")), money(item.get("amount"))
+    row = invoice_columns(index, label, nag, kg, rate, amount)
+    if len(row) <= CHARS_PER_LINE:
+        return [row]
+    # Use a full-width name instead of breaking words into eight-character chunks.
+    name_lines = wrap_text(f"{index}. {label}", CHARS_PER_LINE)
+    numbers = invoice_columns("", "", nag, kg, rate, amount)
+    if len(numbers) <= CHARS_PER_LINE:
+        return name_lines + [numbers]
+    # Never truncate a high-value posting to make it fit.
+    detail = (nag + " NAG  " if nag else "") + kg + " kg x " + rate
+    return name_lines + [lr(detail, amount)]
 
 
 def build_retail_bytes(payload: dict) -> bytes:
@@ -171,60 +175,60 @@ def build_retail_bytes(payload: dict) -> bytes:
     outstanding_amount = float(bill.get("outstanding_amount") or 0)
     running_balance = float(bill["running_balance"]) if bill.get("running_balance") is not None else outstanding_amount
     previous_balance = running_balance - outstanding_amount
-    invoice_type = "Credit" if outstanding_amount > 0 else "Cash"
+    rule = encode_line("=" * CHARS_PER_LINE)
+    out = bytearray(esc_init())
+    out += center("TEST ONLY" if bill.get("bill_number") == "TEST" else "INVOICE")
+    name = str(shop.get("name") or "Shop").upper()
+    if name == "NP CHICKEN SHOP":
+        name = "N P CHICKEN SHOP"
+    out += esc_bold(True) + esc_double(True) + center(name) + esc_double(False) + esc_bold(False)
+    if shop.get("address"):
+        out += center(str(shop["address"]))
+    if shop.get("phone"):
+        out += esc_bold(True) + center(str(shop["phone"]).replace(" ", "")) + esc_bold(False)
 
-    out = bytearray()
-    out += esc_init()
-    out += esc_align("center")
-    out += esc_bold(True) + esc_double(True) + encode_line(str(shop.get("name") or "Shop")) + esc_double(False) + esc_bold(False)
-    for line in [shop.get("proprietor"), shop.get("address"), f"Mob. {shop.get('phone') or ''}"]:
-        if line:
-            out += encode_line(str(line))
-    out += esc_align("left")
-    out += encode_line(hr())
-    out += center("TEST ONLY" if bill.get("bill_number") == "TEST" else "TAX INVOICE")
-    out += encode_line(lr(f"Invoice No: {bill.get('bill_number') or ''}", f"Type: {invoice_type}"))
-    out += encode_line(lr("Date", f"{bill.get('date') or ''} {bill.get('time') or ''}".strip()))
-    out += encode_line(label_value("Cashier", bill.get("cashier_name") or "admin"))
+    date = str(bill.get("date") or "")
+    if len(date) == 10 and date[4] == "-":
+        date = "-".join(reversed(date.split("-")))
+    out += encode_line(f"Bill no       : {bill.get('bill_number') or ''}")
+    out += encode_line(lr(f"Date          : {date}", f"Time : {bill.get('time') or ''}"))
+    for label, value in [("Cashier", bill.get("cashier_name") or "admin"),
+                         ("Customer Name", bill.get("customer_name") or "Walk-in"),
+                         ("Phone", bill.get("customer_phone")), ("Customer Add", bill.get("customer_address"))]:
+        if value:
+            out += encode_line(f"{label:<14}: {value}")
 
-    if bill.get("customer_name"):
-        out += encode_line(label_value("Customer", bill.get("customer_name")))
-    if bill.get("customer_phone"):
-        out += encode_line(label_value("Mobile No", bill.get("customer_phone")))
-    if bill.get("customer_address"):
-        out += encode_line(label_value("Address", bill.get("customer_address")))
-
-    out += encode_line(hr())
-    out += encode_line(lr("Item / Weight x Rate", "Amount"))
-    out += encode_line(hr())
-
+    out += rule
+    out += esc_bold(True) + encode_line(invoice_columns("SL", "ITEM", "NAG", "KGS", "RATE", "AMOUNT")) + esc_bold(False)
+    out += rule
     for idx, item in enumerate(items, start=1):
         for line in retail_item_lines(item, idx):
             out += encode_line(line)
 
     out += encode_line(hr())
-    if not is_dressed_only:
-        out += encode_line(lr("Total NAG", integerish(bill.get("total_nag"))))
-    out += encode_line(lr("Total kg", decimal3(bill.get("total_weight"))))
+    nag = "" if is_dressed_only else f"  NAG: {integerish(bill.get('total_nag'))}"
+    out += encode_line(lr(f"Items: {len(items)}{nag}", f"KGS: {decimal3(bill.get('total_weight'))}"))
     if float(bill.get("ice_amount") or 0) > 0:
         out += encode_line(lr("Items Total", money(bill.get("items_subtotal_amount", bill.get("total_amount")))))
         out += encode_line(lr("Ice Amount", money(bill.get("ice_amount"))))
-    out += esc_bold(True) + encode_line(lr("Total Bill", money(bill.get("total_amount")))) + esc_bold(False)
-
-    out += encode_line(hr())
+    out += rule
+    out += esc_bold(True) + esc_double(True)
+    out += encode_line(lr("TOTAL", money(bill.get("total_amount")), CHARS_PER_LINE // 2))
+    out += esc_double(False) + esc_bold(False) + rule
+    if str(bill.get("payment_mode") or "Cash").strip().lower() != "cash":
+        out += encode_line(lr(f"{bill.get('payment_mode') or 'Cash'} Payment", money(bill.get("paid_amount"))))
+        out += encode_line(hr())
     out += encode_line(lr("Previous Balance", money(previous_balance)))
-    out += encode_line(lr(f"{bill.get('payment_mode') or 'Cash'} Payment", money(bill.get("paid_amount"))))
-    out += esc_bold(True) + encode_line(lr("New Balance", money(running_balance))) + esc_bold(False)
+    out += esc_bold(True) + encode_line(lr("Outstanding balance", money(running_balance))) + esc_bold(False)
     if bill.get("notes"):
         out += encode_line(hr())
         for line in wrap_text(str(bill.get("notes")), CHARS_PER_LINE):
             out += encode_line(line)
 
-    out += payment_qr_block()
-    out += encode_line(hr())
-    out += center(f"Created By: {bill.get('cashier_name') or 'admin'}")
+    out += rule
     out += center("Thank You")
     out += center("Visit Again")
+    out += payment_qr_block()
     out += esc_feed(4)
     out += esc_cut()
     return bytes(out)
@@ -343,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             if self.path == "/health":
-                return self._json(200, {"status": "ok", "bridge": "KNP-thermal-1", "qr": bool(_load_qr_image_bytes())})
+                return self._json(200, {"status": "ok", "bridge": "KNP-thermal-2", "qr": bool(_load_qr_image_bytes())})
             if self.path == "/printers":
                 import win32print  # type: ignore
                 flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
