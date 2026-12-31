@@ -33,7 +33,7 @@ def test_private_customer_statement(db,endpoints):
             assert "error" in report(kind,partial)
     result=report("transactions",p.name)
     assert [r["Party"] for r in result["rows"]]==["Test Raj"]
-    assert report("ledger",p.name)["rows"][-1]["Net"]==320
+    assert report("ledger",p.name)["rows"][-1]["Active Balance"]==320
     txn(db,shop,"SALE",party_id=p.id,amount=30,date=date(2026,12,30))
     assert "error" in report("transactions",p.name,revision=result["revision"])
     assert "error" in report("summary",None,user=m.User(role="STAFF"))
@@ -103,3 +103,36 @@ def test_saved_manual_entry_rechecks_contact(db,endpoints):
     p.phone="9000000001"
     db.commit()
     assert "error" in preview(revision=first["revision"])
+
+
+def test_active_balance_across_bill_payment_and_reprint(db, endpoints):
+    from decimal import Decimal
+    shop = outlet(db)
+    party = client(db, shop, "Example", Decimal("47751.44"))
+    party.phone = "9000000000"
+    txn(db, shop, "PAYMENT", date=date(2026,12,30), party_id=party.id,
+        category="PAID", amount=15896)
+    base = dict(date=date(2026,12,31), party_id=party.id, outlet_id=shop.id)
+    bill = m.RetailBill(**base, bill_number="58", outstanding_amount=Decimal("2462.95"))
+    incoming = m.PaymentReceipt(**base, party_name=party.name, receipt_number="59",
+                                direction="RECEIVED", amount=25000)
+    outgoing = m.PaymentReceipt(**base, party_name=party.name, receipt_number="61",
+                                direction="PAID", amount=1)
+    db.add_all([bill, incoming, outgoing])
+    db.flush()
+    db.add(m.Transaction(**base, type="SALE", category="RETAIL", amount=bill.outstanding_amount,
+                         bill_number="58", source_ref=f"retail-bill:{bill.id}:1",
+                         created_at=datetime(2026,12,31,9)))
+    for hour, r in enumerate([incoming, outgoing], 10):
+        db.add(m.Transaction(**base, type="PAYMENT", category=r.direction, amount=r.amount,
+                             bill_number=r.receipt_number, source_ref=f"payment-receipt:{r.id}",
+                             created_at=datetime(2026,12,31,hour)))
+    db.commit()
+    assert endpoints["document_balances"](db, bill) == (63647.44, 66110.39)
+    for r, expected in [(incoming,(66110.39,41110.39)), (outgoing,(41110.39,41111.39))]:
+        saved = endpoints["get_payment_receipt"](r.id, db, shop)
+        assert saved["balance_verified"]
+        assert (saved["old_balance"], saved["balance_after"]) == expected
+        shared = endpoints["share_document"](dict(kind="receipt",id=str(r.id)),db,
+                    m.User(id=uuid4(),role="OWNER"),scope(shop),shop)
+        assert shared["document"] == saved

@@ -32,7 +32,7 @@ for (const type of ['Dealer', 'Vendor']) {
         requests++;
         assert.equal(url,'/reports/document');
         assert.equal(JSON.parse(body).id,'saved');
-        return {revision:'test',phone:'919999999999',party:'Example',document:{type,date:'2026-09-03',old_balance:1250,
+        return {revision:'test',phone:'919999999999',party:'Example',document:{type,date:'2026-09-03',old_balance:1250,active_balance:1570,
           item:'BB',kg:2,rate:160,nag:1,total:320}};
       }});
     vm.runInContext(source('upload'),app);
@@ -44,6 +44,7 @@ for (const type of ['Dealer', 'Vendor']) {
     vm.runInContext("savedEntryRows.set(row,{signature:entrySignature(row),id:'saved'})",app);
     await send();
     assert.match(captured.message,/Previous balance Rs 1,?250\.00/);
+    assert.match(captured.message,/Active Balance: Rs 1570\.00/);
     assert.equal(captured.phone,'919999999999');
     field.value='Changed';
     await send();
@@ -406,4 +407,22 @@ test("billing profile starts without the directory and cannot cross customers or
     assert.equal(app.getRetailPartyBalance('regular'),expected);
   }
   assert.equal(app.getRetailPartyBalance('regular'),45);
+});
+
+test('active balance agrees across preview, WhatsApp and thermal payload', () => {
+  const app = context({formatDisplayDate:x=>x});
+  vm.runInContext(source('retail'), app);
+  const r = {party_name:'Example', receipt_number:'59', direction:'RECEIVED',
+             old_balance:66110.39, amount:25000, balance_after:41110.39};
+  assert.match(app.getPaymentReceiptShareText(r), /Active Balance: Rs 41110\.39/);
+  assert.match(app.getPaymentReceiptMarkup(r), /Active Balance<\/span><strong>41110\.39/);
+  assert.equal(app.buildPaymentReceiptBridgePayload(r).receipt.balance_after,41110.39);
+  let shown;
+  app.renderPaymentReceiptPreview = doc => { shown = doc.balance_after; };
+  for (const [direction,amount,expected] of [['RECEIVED',25000,41110.39],['PAID',1,66111.39],
+      ['RECEIVED',66110.39,0],['RECEIVED',66111,-0.61]]) {
+    app.buildPaymentReceiptFromForm = () => ({old_balance:66110.39,direction,amount});
+    app.renderPaymentReceiptPreviewFromForm();
+    assert.equal(app.formatBillMoney(shown),expected.toFixed(2));
+  }
 });

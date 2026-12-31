@@ -712,12 +712,18 @@ function getPartyPaymentBalance(party) {
   return getPartyDisplayBalance(party);
 }
 
+let paymentLedgerMode = "account";
+
+function paymentDelta(direction, amount) {
+  return direction === "PAID" && paymentLedgerMode !== "legacy" ? Number(amount) : -Number(amount);
+}
+
 function getPaymentReceiptOldBalanceValue(receipt = null) {
   if (receipt && receipt.old_balance != null && receipt.old_balance !== "") {
     return Number(receipt.old_balance || 0);
   }
   if (receipt && receipt.balance_after != null) {
-    return Number(receipt.balance_after || 0) + Number(receipt.amount || 0);
+    return Number(receipt.balance_after) - paymentDelta(receipt.direction, receipt.amount || 0);
   }
   return getRetailPartyBalance("payment");
 }
@@ -788,6 +794,7 @@ function resetLinkedPaymentReceiptFieldsIfNameChanged() {
 
   if (phoneInput) phoneInput.value = "";
   clearLinkedPartyState(input, phoneInput, null);
+  paymentLedgerMode = "account";
   setRetailPartyBalance("payment", 0);
   if (oldBalanceInput) oldBalanceInput.value = "";
   schedulePaymentReceiptPreviewRender();
@@ -813,6 +820,7 @@ function applyPaymentReceiptPartyToFields(party) {
   if (input) input.value = party.name || input.value;
   if (phoneInput) phoneInput.value = party.phone || "";
   storeLinkedPartyState(input, phoneInput, null, party);
+  paymentLedgerMode = party.ledger_mode || "account";
   setRetailPartyBalance("payment", getPartyPaymentBalance(party));
   schedulePaymentReceiptPreviewRender();
 }
@@ -1432,6 +1440,10 @@ function retailSettlementError(bill) {
 }
 
 function renderRetailPreviewFromForm() {
+  if (!retailDraftDirty && isCurrentRetailBillForActiveMode()) {
+    renderRetailPreview(currentRetailBill);
+    return;
+  }
   renderRetailPreview(buildRetailBillFromForm(retailBillingMode), true);
 }
 
@@ -1452,7 +1464,13 @@ function buildPaymentReceiptFromForm() {
 }
 
 function renderPaymentReceiptPreviewFromForm() {
-  renderPaymentReceiptPreview(buildPaymentReceiptFromForm(), true);
+  if (currentPaymentReceipt && !paymentReceiptDraftDirty) {
+    renderPaymentReceiptPreview(currentPaymentReceipt);
+    return;
+  }
+  const draft = buildPaymentReceiptFromForm();
+  draft.balance_after = draft.old_balance + paymentDelta(draft.direction, draft.amount);
+  renderPaymentReceiptPreview(draft, true);
 }
 
 function markRetailAmountDirty(source) {
@@ -1567,6 +1585,7 @@ function populateRetailFormFromBill(bill) {
     addDressedRetailRow();
   }
 
+  setRetailPartyBalance(formMode, bill.old_balance ?? 0);
   currentRetailBill = bill;
   retailDraftDirty = false;
   retailBillCompleted = true;
@@ -1723,7 +1742,10 @@ async function submitRetailBill(options) {
   }
   billRequest = null;
   try {
-    if (activeForm) currentRetailBill = data.bill;
+    if (activeForm) {
+      currentRetailBill = data.bill;
+      setRetailPartyBalance(retailBillingMode, data.bill.old_balance ?? getRetailPartyBalance(retailBillingMode));
+    }
     if (pending) removePendingCopy(pending);
     if (!activeForm) return null;
     retailDraftDirty = false;
@@ -1752,6 +1774,7 @@ function populatePaymentReceiptForm(receipt) {
   document.getElementById("paymentReceiptMode").value = receipt.payment_mode || "Cash";
   document.getElementById("paymentReceiptAmount").value = receipt.amount ?? "";
   document.getElementById("paymentReceiptNotes").value = receipt.notes || "";
+  paymentLedgerMode = receipt.ledger_mode || "account";
   setRetailPartyBalance("payment", getPaymentReceiptOldBalanceValue(receipt));
   syncPaymentReceiptOldBalanceField(getPaymentReceiptOldBalanceValue(receipt));
 
@@ -1809,6 +1832,8 @@ async function submitPaymentReceipt(options) {
 
     receiptRequest = null;
     currentPaymentReceipt = data.receipt;
+    paymentLedgerMode = currentPaymentReceipt.ledger_mode || "account";
+    setRetailPartyBalance("payment", getPaymentReceiptOldBalanceValue(currentPaymentReceipt));
     paymentReceiptDraftDirty = false;
     paymentReceiptCompleted = true;
     renderPaymentReceiptPreview(currentPaymentReceipt);
@@ -2234,7 +2259,7 @@ function getRetailBillShareText(bill) {
   lines.push(`Total KGS: ${Number(bill.total_weight || 0).toFixed(3)}`);
   lines.push(`Total Amount: Rs ${formatBillMoney(bill.total_amount)}`);
   lines.push(`Received: Rs ${formatBillMoney(bill.paid_amount)}`);
-  lines.push(`Balance after bill: Rs ${formatBillMoney(receiptOutstanding)}`);
+  lines.push(`Active Balance: Rs ${formatBillMoney(receiptOutstanding)}`);
   lines.push(`Mode: ${bill.payment_mode || "Cash"}`);
 
   lines.push("");
@@ -2291,7 +2316,8 @@ async function shareSavedDocument(kind,id,unchanged){
     const message=kind==="bill"?getRetailBillShareText(doc):kind==="receipt"?getPaymentReceiptShareText(doc):
       [doc.type+" · "+doc.date,data.party,doc.number?"Bill "+doc.number:"",doc.category,
        doc.item+" · "+doc.nag+" NAG · "+doc.kg+" kg × Rs "+doc.rate,
-       "Amount Rs "+formatBillMoney(doc.total),"Previous balance Rs "+formatBillMoney(doc.old_balance)].filter(Boolean).join("\n");
+       "Amount Rs "+formatBillMoney(doc.total),"Previous balance Rs "+formatBillMoney(doc.old_balance),
+       doc.active_balance == null ? "" : "Active Balance: Rs "+formatBillMoney(doc.active_balance)].filter(Boolean).join("\n");
     if(!confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message))return;
     const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"});
     if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
@@ -2323,7 +2349,7 @@ function getPaymentReceiptShareText(receipt) {
     `Old Balance: Rs ${formatBillMoney(oldBalance)}`,
     `${directionLabel}: Rs ${formatBillMoney(receipt.amount)}`,
     `Mode: ${receipt.payment_mode || "Cash"}`,
-    `Balance After Payment: Rs ${formatBillMoney(receipt.balance_after)}`
+    `Active Balance: Rs ${formatBillMoney(receipt.balance_after)}`
   ];
 
   lines.push(RETAIL_SHOP_PROFILE.phone);
@@ -2350,6 +2376,7 @@ function resetPaymentReceiptForm() {
   document.getElementById("paymentReceiptMode").value = "Cash";
   document.getElementById("paymentReceiptCashier").value = "admin";
   document.getElementById("paymentReceiptDate").value = formatDateInput(new Date());
+  paymentLedgerMode = "account";
   setRetailPartyBalance("payment", 0);
   if (paymentOldBalance) paymentOldBalance.value = "";
   receiptRequest = null;
@@ -2573,7 +2600,8 @@ async function hydrateRetailCustomerProfile(name, mode = retailBillingMode) {
   if (phoneInput) phoneInput.value = party.phone || "";
   if (addressInput) addressInput.value = party.address || "";
   storeLinkedPartyState(input, phoneInput, addressInput, party);
-  setRetailPartyBalance(mode, getPartyDisplayBalance(party));
+  const sameBill = currentRetailBill?.id && normalizeRetailPartyLookup(currentRetailBill.customer_name) === normalizeRetailPartyLookup(party.name);
+  setRetailPartyBalance(mode, sameBill ? currentRetailBill.old_balance ?? getPartyDisplayBalance(party) : getPartyDisplayBalance(party));
   scheduleRetailPreviewRender();
 }
 
@@ -2588,7 +2616,10 @@ async function hydratePaymentReceiptPartyProfile(name) {
   const phoneInput = document.getElementById("paymentReceiptPartyPhone");
   if (phoneInput) phoneInput.value = party.phone || "";
   storeLinkedPartyState(input, phoneInput, null, party);
-  setRetailPartyBalance("payment", getPartyPaymentBalance(party));
+  const saved = currentPaymentReceipt?.id && normalizeRetailPartyLookup(currentPaymentReceipt.party_name) === normalizeRetailPartyLookup(party.name)
+    ? currentPaymentReceipt : null;
+  paymentLedgerMode = saved?.ledger_mode || party.ledger_mode || "account";
+  setRetailPartyBalance("payment", saved?.old_balance ?? getPartyPaymentBalance(party));
   schedulePaymentReceiptPreviewRender();
 }
 
@@ -2798,7 +2829,7 @@ function getRetailReceiptMarkup(bill) {
     ${line("TOTAL", bill.total_amount, "slip-rule slip-total")}
     ${String(bill.payment_mode || "Cash").trim().toLowerCase() === "cash" ? "" : line(bill.payment_mode + " Payment", bill.paid_amount)}
     ${line("Old Balance", previous, "slip-count")}
-    ${line("Outstanding balance", balance)}
+    ${line("Active Balance", balance)}
     ${bill.requires_customer && !bill.customer_name ? '<div>Known customer name is required when this bill has credit outstanding.</div>' : ""}
     ${bill.notes ? `<div>${escapeHtml(bill.notes)}</div>` : ""}
     <div class="slip-end">Thank You<br>Visit Again</div>
@@ -2846,7 +2877,7 @@ function getPaymentReceiptMarkup(receipt) {
         <p><span>Direction</span><strong>${escapeHtml(receipt.direction || "RECEIVED")}</strong></p>
         <p><span>Mode</span><strong>${escapeHtml(receipt.payment_mode || "Cash")}</strong></p>
         <p class="thermal-total"><span>${amountLabel}</span><strong>${formatBillMoney(receipt.amount)}</strong></p>
-        <p><span>Balance After Payment</span><strong>${formatBillMoney(receipt.balance_after)}</strong></p>
+        <p><span>Active Balance</span><strong>${formatBillMoney(receipt.balance_after)}</strong></p>
       </div>
       ${receipt.notes ? `<div class="thermal-notes">${escapeHtml(receipt.notes)}</div>` : ""}
 

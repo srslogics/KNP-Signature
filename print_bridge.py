@@ -219,7 +219,7 @@ def build_retail_bytes(payload: dict) -> bytes:
         out += encode_line(lr(f"{bill.get('payment_mode') or 'Cash'} Payment", money(bill.get("paid_amount"))))
         out += encode_line(hr())
     out += encode_line(lr("Previous Balance", money(previous_balance)))
-    out += esc_bold(True) + encode_line(lr("Outstanding balance", money(running_balance))) + esc_bold(False)
+    out += esc_bold(True) + encode_line(lr("Active Balance", money(running_balance))) + esc_bold(False)
     if bill.get("notes"):
         out += encode_line(hr())
         for line in wrap_text(str(bill.get("notes")), CHARS_PER_LINE):
@@ -266,7 +266,7 @@ def build_payment_receipt_bytes(payload: dict) -> bytes:
     out += esc_bold(True) + encode_line(lr(amount_label, money(receipt.get("amount")))) + esc_bold(False)
     if receipt.get("old_balance") is not None:
         out += encode_line(lr("Old Balance", money(receipt["old_balance"])))
-    out += encode_line(lr("Balance After", money(receipt.get("balance_after"))))
+    out += encode_line(lr("Active Balance", money(receipt.get("balance_after"))))
     if receipt.get("notes"):
         out += encode_line(hr())
         for line in wrap_text(str(receipt.get("notes")), CHARS_PER_LINE):

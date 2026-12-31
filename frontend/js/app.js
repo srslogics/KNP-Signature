@@ -1009,7 +1009,7 @@ function loadPage(page) {
               <h2 id="payableBalance">₹ 0</h2>
             </div>
             <div class="summary-box">
-              <span>Balance</span>
+              <span>Active Balance</span>
               <h2 id="totalBalance">₹ 0</h2>
             </div>
           </div>

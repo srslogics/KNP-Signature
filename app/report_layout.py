@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from decimal import Decimal
 
 FONTS = Path(__file__).parent / 'fonts'
-MONEY = set('Amount|Balance|Rate|Sales|Purchase|Profit|Adjusted Profit|Payment Received|Payment Paid|Opening|Receivable|Payable|Net Outstanding|Unclassified Balance|Old Bal|Purchases|Payment|Total|Debit|Credit|Account Balance|Net|Bill Amount|Paid|Outstanding'.split('|'))
+MONEY = set('Amount|Balance|Rate|Sales|Purchase|Profit|Adjusted Profit|Payment Received|Payment Paid|Opening|Receivable|Payable|Net Outstanding|Unclassified Balance|Old Bal|Purchases|Payment|Total|Debit|Credit|Account Balance|Active Balance|Net|Bill Amount|Paid|Outstanding'.split('|'))
 PDFIUM = Lock()
 
 

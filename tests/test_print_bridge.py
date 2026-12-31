@@ -75,7 +75,7 @@ def test_large_lines_and_customer_advance(monkeypatch, kind):
     assert result.startswith(bridge.esc_init()) and result.endswith(bridge.esc_cut())
     assert result.count(bridge.esc_cut()) == 1
     assert re.search(rb"Previous Balance +-100\.00", result)
-    assert re.search(rb"Outstanding balance +0\.00", result)
+    assert re.search(rb"Active Balance +0\.00", result)
     assert b"285377.63" in result and b"285387.63" in result
     clean = re.sub(rb"\x1b[Ea].|\x1d!.|\x1b@|\x1dV\x00", b"", result)
     assert max(map(len, clean.splitlines())) <= 42
@@ -85,7 +85,7 @@ def test_large_lines_and_customer_advance(monkeypatch, kind):
 def test_receipt_balances(direction, label):
     data = bridge.build_payment_receipt_bytes({"receipt": {
         "direction": direction, "amount": 200, "old_balance": 700, "balance_after": 500}})
-    assert label in data and b"700.00" in data and b"500.00" in data and b"200.00" in data
+    assert b"Active Balance" in data and label in data and b"700.00" in data and b"500.00" in data and b"200.00" in data
     assert data.endswith(bridge.esc_cut())
 
 

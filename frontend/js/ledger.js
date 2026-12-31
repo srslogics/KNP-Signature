@@ -244,12 +244,12 @@ async function searchLedger(page = 0, showAll = false, previousSearch = null) {
       card.hidden = !accountMode;
     });
     const totalLabel = document.querySelector?.("#totalBalance")?.previousElementSibling;
-    if (totalLabel) totalLabel.innerText = accountMode ? "Net (Receivable - Payable)" : "Balance";
+    if (totalLabel) totalLabel.innerText = "Active Balance";
     const head = document.getElementById("ledgerHead");
     if (!head) return;
     head.innerHTML = accountMode
-      ? `<tr><th>Date</th><th>Account</th><th>Transaction</th><th>Ref</th><th>Details</th><th>Debit</th><th>Credit</th><th>Account Balance</th><th>Net</th></tr>`
-      : `<tr><th>Date</th><th>Transaction</th><th>Ref</th><th>Details</th><th>Amount</th><th>Balance</th></tr>`;
+      ? `<tr><th>Date</th><th>Account</th><th>Transaction</th><th>Ref</th><th>Details</th><th>Debit</th><th>Credit</th><th>Account Balance</th><th>Active Balance</th></tr>`
+      : `<tr><th>Date</th><th>Transaction</th><th>Ref</th><th>Details</th><th>Amount</th><th>Active Balance</th></tr>`;
     document.querySelector?.(".ledger-table")?.classList.toggle("account-ledger", accountMode);
   }
 

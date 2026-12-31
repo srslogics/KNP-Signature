@@ -124,7 +124,7 @@ def test_current_profiles_and_receipts_switch_to_account_balance_on_cutover(db, 
     db.add_all([received, paid])
     db.commit()
     assert endpoints['get_payment_receipt'](received.id, db, outlet)['balance_after'] == 1250
-    assert endpoints['get_payment_receipt'](paid.id, db, outlet)['balance_after'] == 0
+    assert endpoints['get_payment_receipt'](paid.id, db, outlet)['balance_after'] == 1250
 
 
 def test_future_cutover_opening_is_hidden_until_05_september(db, endpoints, account):

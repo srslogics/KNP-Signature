@@ -75,7 +75,7 @@ test("pending bills and failed saves never print",async()=>{
 test("payment voucher uses the payment endpoint and advances once",async()=>{
   const {app,events}=setup(async(url,options)=>{
     assert.ok(url.endsWith("/print/payment-receipt"));
-    assert.equal(JSON.parse(options.body).receipt.old_balance,700);
+    assert.equal(JSON.parse(options.body).receipt.old_balance,300);
     return success;
   });
   vm.runInContext("retailBillingMode='payment';currentPaymentReceipt={receipt_number:'3',direction:'PAID',balance_after:500,amount:200}",app);

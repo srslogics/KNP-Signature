@@ -1275,13 +1275,6 @@ def pending_legacy_balances_as_of(db, scope, as_of):
             for party_id, rows in grouped.items()}
 
 
-def payment_direction_balance(balances, direction):
-    if balances.get("ledger_mode") == ACCOUNT_LEDGER:
-        normalized = normalize_balances(balances)
-        return normalized["payable"] if str(direction or "").upper() == "PAID" else normalized["receivable"]
-    return Decimal(balances.get("balance", 0))
-
-
 def build_ledger(db: Session, txns, opening_balances=None, mode=None, as_of=None, prepared=False, balances_only=False, page_info=None):
     as_of = as_of or ledger_today()
     mode = mode or ledger_mode_for_date(as_of)
@@ -1700,7 +1693,7 @@ def report_response(rows, columns, filename, file_format, title, meta_rows=None)
                     vertical="center"
                 )
                 if isinstance(raw_value, (int, float, Decimal)):
-                    if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
+                    if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Active Balance"]:
                         cell.number_format = '₹#,##0.00'
                     elif column in ["KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "Live Cut Kg", "Mortality Kg"]:
                         cell.number_format = '#,##0.000'
@@ -1808,7 +1801,7 @@ def pdf_format_value(column, value):
     if isinstance(value, Decimal):
         value = float(value)
     if isinstance(value, (int, float)):
-        if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Net"]:
+        if column in ["Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "Bill Amount", "Paid", "Outstanding", "Debit", "Credit", "Account Balance", "Active Balance"]:
             return f"Rs {value:,.2f}"
         if column in ["KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "Live Cut Kg", "Mortality Kg"]:
             return f"{value:,.3f}"
@@ -2201,13 +2194,20 @@ def document_balances(db, doc, receipt=False):
         # Use the ledger's own ordering and cutover rules, including synthetic opening entries.
         same=prior+rows[:index]
         balances=build_ledger(db,same,opening_balances=opening,mode=mode,as_of=doc.date,balances_only=True)[0]
-        return float(payment_direction_balance(balances,doc.direction) if receipt else balances["balance"])
+        return balances["balance"]
     before,after=at(min(matched)),at(max(matched)+1)
-    if receipt and abs(before-float(doc.amount)-after)>0.000001:
+    if receipt:
+        # Paying reduces payable and increases net. Legacy ledgers subtract both directions.
+        if doc.direction not in ("RECEIVED", "PAID") or doc.amount is None:
+            return None
+        amount = Decimal(str(doc.amount))
+        delta = amount if mode == ACCOUNT_LEDGER and doc.direction == "PAID" else -amount
+        if before + delta != after:
+            return None
+    elif mode == ACCOUNT_LEDGER and (doc.outstanding_amount is None or
+                                    abs(before + Decimal(str(doc.outstanding_amount)) - after) > Decimal("0.000001")):
         return None
-    if not receipt and mode==ACCOUNT_LEDGER and (doc.outstanding_amount is None or abs(before+float(doc.outstanding_amount)-after)>0.000001):
-        return None
-    return before,after
+    return float(before), float(after)
 
 
 def bill_snapshot(db,bill,data):
@@ -2221,10 +2221,11 @@ def receipt_snapshot(db,receipt):
     pair=document_balances(db,receipt,True)
     if pair:
         data=serialize_payment_receipt(receipt,pair[1])
-        data.update(old_balance=pair[0],balance_verified=True)
+        data.update(old_balance=pair[0],balance_verified=True,
+                    ledger_mode=LEGACY_LEDGER if receipt.party_id in PENDING_PARTY_IDS else ledger_mode_for_date(receipt.date))
         return data
     balances=current_party_balances(db,receipt.party_id,{"mode":"single","outlet_id":receipt.outlet_id})
-    return dict(serialize_payment_receipt(receipt,payment_direction_balance(balances,receipt.direction)),
+    return dict(serialize_payment_receipt(receipt,balances["balance"]),
                 balance_verified=False)
 
 
@@ -3943,6 +3944,7 @@ def get_party_profile(name: str, db: Session = Depends(get_db), scope=Depends(ge
             "phone": party.phone or "",
             "address": party.address or "",
             "balance_after": float(primary_balance),
+            "ledger_mode": balances["ledger_mode"],
             "receivable_balance": serialized_balances["receivable"],
             "payable_balance": serialized_balances["payable"],
             "net_balance": serialized_balances["net"],
@@ -4259,9 +4261,10 @@ def share_document(payload: dict=Body(...), db: Session=Depends(get_db),user=Dep
             model.date<=doc.date).order_by(model.date,model.created_at,model.id).all()
         previous=rows[:next(i for i,r in enumerate(rows) if r.id==key)]
         before=build_ledger(db,previous,as_of=doc.date,balances_only=True)[0]
+        after=build_ledger(db,previous+[doc],as_of=doc.date,balances_only=True)[0]
         data=dict(date=str(doc.date),type=doc.type,item=doc.item_type,nag=doc.quantity or 0,
                   kg=doc.weight,rate=doc.rate,total=doc.amount,number=doc.bill_number,
-                  category=doc.category,old_balance=before["balance"],balance_verified=True)
+                  category=doc.category,old_balance=before["balance"],active_balance=after["balance"],balance_verified=True)
     if not data["balance_verified"]:
         return {"error":"Missing ledger reference. Review before sharing."}
     result={"party":party.name,"phone":party.phone,"document":data}
@@ -4397,14 +4400,15 @@ def collect_report(
                 "Debit": row.get("debit", 0),
                 "Credit": row.get("credit", 0),
                 "Account Balance": row.get("account_balance", 0),
-                "Net": row.get("net_balance", 0),
+                "Net": row["net_balance"],  # Compatibility for existing JSON consumers.
+                "Active Balance": row["net_balance"],
             } for row in ledger]
             rows.append({
                 "Date": "", "Account": "", "Type": "Closing Balance", "Bill No": "",
                 "Details": "", "Debit": "", "Credit": "",
-                "Account Balance": "", "Net": float(balances["net"]),
+                "Account Balance": "", "Net": float(balances["net"]), "Active Balance": float(balances["net"]),
             })
-            columns = ["Date", "Account", "Type", "Bill No", "Details", "Debit", "Credit", "Account Balance", "Net"]
+            columns = ["Date", "Account", "Type", "Bill No", "Details", "Debit", "Credit", "Account Balance", "Active Balance"]
         else:
             rows = [{
                 "Date": format_export_date(row["date"]),
@@ -4438,7 +4442,7 @@ def collect_report(
             f"Opening Payable: {float(opening_balances['payable']):,.2f}",
             f"Closing Receivable: {float(balances['receivable']):,.2f}",
             f"Closing Payable: {float(balances['payable']):,.2f}",
-            f"Closing Net: {float(balances['net']):,.2f}",
+            f"Active Balance: {float(balances['net']):,.2f}",
         ] if mode == ACCOUNT_LEDGER else [
             f"Opening Balance: {float(opening_balances['balance']):,.2f}",
             f"Closing Balance: {float(balances['balance']):,.2f}",
