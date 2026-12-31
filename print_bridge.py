@@ -174,7 +174,7 @@ def build_retail_bytes(payload: dict) -> bytes:
     is_dressed_only = bool(items) and all(str(i.get("line_type") or "STANDARD").upper() == "DRESSED" for i in items)
     outstanding_amount = float(bill.get("outstanding_amount") or 0)
     running_balance = float(bill["running_balance"]) if bill.get("running_balance") is not None else outstanding_amount
-    previous_balance = running_balance - outstanding_amount
+    previous_balance = bill["old_balance"] if bill.get("old_balance") is not None else running_balance - outstanding_amount
     rule = encode_line("=" * CHARS_PER_LINE)
     out = bytearray(esc_init())
     out += center("TEST ONLY" if bill.get("bill_number") == "TEST" else "INVOICE")

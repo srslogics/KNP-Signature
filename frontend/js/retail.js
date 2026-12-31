@@ -85,6 +85,7 @@ async function printDocument(kind) {
                    : await savePaymentReceipt({ autoStartNext: false });
     }
     if (!doc || doc.local_only || !active()) return;
+    if(doc.balance_verified===false && (doc.customer_name||doc.party_name))return showToast("Check the missing ledger reference before printing.");
     if (retail ? !doc.items?.length : !(Number(doc.amount) > 0)) {
       return showToast("No saved document ready to print");
     }
@@ -131,6 +132,7 @@ function buildRetailBridgePayload(bill) {
       payment_mode: bill.payment_mode || "Cash",
       paid_amount: Number(bill.paid_amount || 0),
       outstanding_amount: Number(bill.outstanding_amount || 0),
+      old_balance: bill.old_balance,
       running_balance: Number(bill.party_balance ?? bill.outstanding_amount ?? 0),
       total_amount: Number(bill.total_amount || 0),
       total_weight: Number(bill.total_weight || 0),
@@ -1590,6 +1592,7 @@ function renderRetailPreview(bill, isDraft = false) {
     preview.textContent = error;
     return;
   }
+  if(bill?.customer_name && bill.balance_verified===false){preview.textContent="Check the ledger before sharing.";return;}
   preview.innerHTML = getRetailReceiptMarkup(bill);
 }
 
@@ -1597,6 +1600,7 @@ function renderPaymentReceiptPreview(receipt, isDraft = false) {
   const preview = document.getElementById("retailPreview");
   if (!preview) return;
 
+  if(receipt?.balance_verified===false){preview.textContent="Ledger reference missing. Check the receipt.";return;}
   if (!receipt || !receipt.party_name || Number(receipt.amount || 0) <= 0) {
     preview.innerHTML = `<div class="thermal-empty">Add party name and amount to preview the payment receipt.</div>`;
     return;
@@ -2224,17 +2228,15 @@ function getRetailBillShareText(bill) {
   const receiptOutstanding = bill.customer_name
     ? Number((bill.party_balance ?? bill.outstanding_amount) || 0)
     : Number(bill.outstanding_amount || 0);
-  const previousBalance = receiptOutstanding - Number(bill.outstanding_amount || 0);
+  const previousBalance = bill.old_balance ?? (receiptOutstanding - Number(bill.outstanding_amount || 0));
   lines.push(`Old Balance: Rs ${formatBillMoney(previousBalance)}`);
   lines.push(`Total NAG: ${formatBillNag(bill.total_nag || bill.total_quantity || 0)}`);
   lines.push(`Total KGS: ${Number(bill.total_weight || 0).toFixed(3)}`);
   lines.push(`Total Amount: Rs ${formatBillMoney(bill.total_amount)}`);
   lines.push(`Received: Rs ${formatBillMoney(bill.paid_amount)}`);
-  lines.push(`Active Balance: Rs ${formatBillMoney(receiptOutstanding)}`);
+  lines.push(`Balance after bill: Rs ${formatBillMoney(receiptOutstanding)}`);
   lines.push(`Mode: ${bill.payment_mode || "Cash"}`);
-  if (bill.notes) {
-    lines.push(`Notes: ${bill.notes}`);
-  }
+
   lines.push("");
   lines.push(`Thank you`);
   lines.push(`${RETAIL_SHOP_PROFILE.phone}`);
@@ -2242,6 +2244,7 @@ function getRetailBillShareText(bill) {
 }
 
 function normalizeRetailWhatsAppPhoneNumber(value) {
+  if (!/^[+0-9 ()-]+$/.test(String(value||"")))return "";
   const candidates = String(value || "")
     .split(/[\/,;|]+/)
     .map(part => part.replace(/\D/g, ""))
@@ -2273,50 +2276,36 @@ function openRetailWhatsAppConversation(phone, message, pendingWindow = null) {
   return true;
 }
 
-async function resolveRetailWhatsAppPhone(partyName, currentPhone) {
-  if (normalizeRetailWhatsAppPhoneNumber(currentPhone)) return currentPhone;
-  const name = String(partyName || "").trim();
-  if (name.length < 2) return currentPhone || "";
-
-  try {
-    const party = await fetchRetailPartyProfile(name);
-    return party?.phone || currentPhone || "";
-  } catch (error) {
-    console.error("WhatsApp party phone lookup failed", error);
-    return currentPhone || "";
-  }
+async function shareSavedDocument(kind,id,unchanged){
+  if(!id)return showToast("Save the document before sharing.");
+  const outlet=getSelectedOutletId(),token=getAuthToken();
+  const popup=window.open("about:blank","_blank");
+  let opened=false;
+  try{
+    const data=await apiCall("/reports/document","POST",JSON.stringify({kind,id}),{"Content-Type":"application/json"});
+    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
+    if(data.error)return showToast(data.error);
+    const phone=normalizeRetailWhatsAppPhoneNumber(data.phone);
+    if(!phone)return showToast("Save a single valid WhatsApp number first.");
+    const doc=data.document;
+    const message=kind==="bill"?getRetailBillShareText(doc):kind==="receipt"?getPaymentReceiptShareText(doc):
+      [doc.type+" · "+doc.date,data.party,doc.number?"Bill "+doc.number:"",doc.category,
+       doc.item+" · "+doc.nag+" NAG · "+doc.kg+" kg × Rs "+doc.rate,
+       "Amount Rs "+formatBillMoney(doc.total),"Previous balance Rs "+formatBillMoney(doc.old_balance)].filter(Boolean).join("\n");
+    if(!confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message))return;
+    const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"});
+    if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
+    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
+    opened=openRetailWhatsAppConversation(phone,message,popup);
+    if(opened)showToast("Check the WhatsApp chat and press Send. Delivery is unconfirmed.");
+  }catch{showToast("Unable to verify saved document.");}
+  finally{if(!opened)popup?.close();}
 }
-
-async function sendCurrentRetailBill() {
-  if (currentRetailBill?.local_only) return showToast("Sync the pending bill first.");
-  const pendingWindow = window.open("about:blank", "_blank");
-  let bill = currentRetailBill;
-
-  if (!bill || retailDraftDirty || !isCurrentRetailBillForActiveMode()) {
-    bill = await saveRetailBill({ autoStartNext: false });
-  }
-
-  if (!bill || !(bill.items || []).length) {
-    if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
-    if (bill) showToast("No bill ready to send");
-    return;
-  }
-
-  const shareText = getRetailBillShareText(bill);
-  const customerPhone = await resolveRetailWhatsAppPhone(bill.customer_name, bill.customer_phone);
-
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(shareText);
-    } catch (e) {
-      console.error("Clipboard copy failed", e);
-    }
-  }
-
-  if (openRetailWhatsAppConversation(customerPhone, shareText, pendingWindow)) {
-    showToast("WhatsApp opened for this party");
-    startNextRetailBill();
-  }
+async function sendCurrentRetailBill(){
+  const bill=currentRetailBill;
+  if(!bill || bill.local_only || retailDraftDirty || !isCurrentRetailBillForActiveMode())
+    return showToast("Save and sync the bill before sharing.");
+  return shareSavedDocument("bill",bill.id,()=>bill===currentRetailBill&&!retailDraftDirty);
 }
 
 function printCurrentPaymentReceipt() {
@@ -2336,39 +2325,15 @@ function getPaymentReceiptShareText(receipt) {
     `Mode: ${receipt.payment_mode || "Cash"}`,
     `Balance After Payment: Rs ${formatBillMoney(receipt.balance_after)}`
   ];
-  if (receipt.notes) lines.push(`Notes: ${receipt.notes}`);
+
   lines.push(RETAIL_SHOP_PROFILE.phone);
   return lines.join("\n");
 }
 
-async function sendCurrentPaymentReceipt() {
-  const pendingWindow = window.open("about:blank", "_blank");
-  let receipt = currentPaymentReceipt;
-  if (!receipt || paymentReceiptDraftDirty) {
-    receipt = await savePaymentReceipt({ autoStartNext: false });
-  }
-
-  if (!receipt || Number(receipt.amount || 0) <= 0) {
-    if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
-    showToast("No payment receipt ready to send");
-    return;
-  }
-
-  const shareText = getPaymentReceiptShareText(receipt);
-  const partyPhone = await resolveRetailWhatsAppPhone(receipt.party_name, receipt.party_phone);
-
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(shareText);
-    } catch (e) {
-      console.error("Clipboard copy failed", e);
-    }
-  }
-
-  if (openRetailWhatsAppConversation(partyPhone, shareText, pendingWindow)) {
-    showToast("WhatsApp opened for this party");
-    startNextPaymentReceipt();
-  }
+async function sendCurrentPaymentReceipt(){
+  const receipt=currentPaymentReceipt;
+  if(!receipt||paymentReceiptDraftDirty)return showToast("Save the receipt before sharing.");
+  return shareSavedDocument("receipt",receipt.id,()=>receipt===currentPaymentReceipt&&!paymentReceiptDraftDirty);
 }
 
 function resetPaymentReceiptForm() {
@@ -2786,7 +2751,7 @@ function downloadFile(file) {
 function getRetailReceiptMarkup(bill) {
   const items = bill.items || [];
   const balance = Number(bill.party_balance ?? bill.outstanding_amount ?? 0);
-  const previous = balance - Number(bill.outstanding_amount || 0);
+  const previous = bill.old_balance ?? (balance - Number(bill.outstanding_amount || 0));
   const date = String(bill.date || "").replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$3-$2-$1");
   const time = bill.time || new Date().toLocaleTimeString("en-GB");
   const shop = RETAIL_SHOP_PROFILE;

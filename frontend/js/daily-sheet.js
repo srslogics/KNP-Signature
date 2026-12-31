@@ -3,6 +3,7 @@ let lastDailySheetExport = null;
 
 async function loadDailySheet() {
   const request = ++dailySheetRequest;
+  const outlet=getSelectedOutletId(),actor=getAuthToken();
   const date = document.getElementById("dailySheetDate")?.value;
   const sheetType = document.getElementById("dailySheetType")?.value || "stock";
   const title = document.getElementById("dailySheetTitle");
@@ -11,7 +12,7 @@ async function loadDailySheet() {
 
   if (!date || !title || !meta || !content) return;
 
-  title.innerText = `${formatSheetType(sheetType)} ${formatDisplayDate(date)}`;
+  title.innerText = `KNP Signature · ${getSelectedOutletLabel()} · Internal · ${formatSheetType(sheetType)} ${formatDisplayDate(date)}`;
   meta.className = "notice info";
   meta.innerHTML = "<strong>Loading daily sheet...</strong>";
   content.innerHTML = "";
@@ -20,7 +21,7 @@ async function loadDailySheet() {
   try {
     const data = await apiCall(`/daily-sheet?date=${encodeURIComponent(date)}&sheet_type=${encodeURIComponent(sheetType)}`);
 
-    if (request !== dailySheetRequest) return;
+    if (request !== dailySheetRequest || outlet!==getSelectedOutletId() || actor!==getAuthToken()) return;
     if (data.error) {
       meta.className = "notice error";
       meta.textContent = data.error;
@@ -29,7 +30,7 @@ async function loadDailySheet() {
 
     lastDailySheetExport = {
       date,
-      sheetType,
+      sheetType,outlet,actor,
       title: data.title || formatSheetType(sheetType),
       data
     };
@@ -97,14 +98,25 @@ async function loadDailySheet() {
     meta.innerHTML = "<strong>Old balance is the balance up to the previous day. Business and payments are for the selected day.</strong>";
     content.appendChild(createBalanceSheetSection(data.title || formatSheetType(sheetType), data.rows || [], data.totals));
   } catch (e) {
-    if (request !== dailySheetRequest) return;
+    if (request !== dailySheetRequest || outlet!==getSelectedOutletId() || actor!==getAuthToken()) return;
     console.error(e);
     meta.className = "notice error";
     meta.innerHTML = "<strong>Daily sheet failed to load.</strong>";
   }
 }
 
+function currentDailySheet(){
+  const s=lastDailySheetExport;
+  return s && s.outlet===getSelectedOutletId() && s.actor===getAuthToken() &&
+    s.date===document.getElementById("dailySheetDate")?.value &&
+    s.sheetType===document.getElementById("dailySheetType")?.value;
+}
+async function printDailySheet(){
+  await loadDailySheet();
+  if(currentDailySheet())window.print();
+}
 async function downloadDailySheetExcel() {
+  if(!currentDailySheet())return showToast("Reload the selected sheet before exporting.");
   const { date, sheetType } = lastDailySheetExport || {};
 
   if (!date) {
@@ -156,6 +168,7 @@ async function downloadDailySheetExcelFile(date, sheetType) {
   }
 
   const blob = await response.blob();
+  if(!currentDailySheet()||lastDailySheetExport.date!==date||lastDailySheetExport.sheetType!==sheetType||authToken!==getAuthToken()||selectedOutletId!==getSelectedOutletId())return;
   const title = lastDailySheetExport?.title || formatSheetType(sheetType);
   const safeTitle = String(title || "daily-sheet")
     .replace(/[^a-z0-9]+/gi, "-")
@@ -164,12 +177,12 @@ async function downloadDailySheetExcelFile(date, sheetType) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${safeTitle || "daily-sheet"}-${date}.xlsx`;
+  link.download = `KNP-${getSelectedOutletLabel()}-${safeTitle || "daily-sheet"}-${date}.xlsx`;
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
-  showToast("Excel downloaded");
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  showToast("Excel download requested");
 }
 
 function createSheetSection(title, section) {

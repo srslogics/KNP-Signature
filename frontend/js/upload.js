@@ -533,129 +533,19 @@ function calculateManualRowAmount(weight, rate) {
   return qty * price;
 }
 
-async function fetchUploadPartyDetails(name) {
-  const query = String(name || "").trim();
-  if (!query) return { phone: "", balance: 0, receivable: 0, payable: 0 };
-
-  try {
-    const data = await optionalApiCall(`/party/profile?name=${encodeURIComponent(query)}`, null, "GET", null, { cache: false });
-    const party = data?.party || {};
-    return {
-      phone: sanitizeWhatsAppPhoneNumber(data?.party?.phone || data?.phone || ""),
-      balance: Number(party.balance_after || data?.balance_after || 0),
-      receivable: Number(party.receivable_balance || data?.balances?.receivable || 0),
-      payable: Number(party.payable_balance || data?.balances?.payable || 0)
-    };
-  } catch (error) {
-    console.error(error);
-    return { phone: "", balance: 0, receivable: 0, payable: 0 };
-  }
+const savedEntryRows=new WeakMap();
+function entrySignature(row){
+  return JSON.stringify([getSelectedOutletId(),getAuthToken(),document.getElementById("uploadWorkingDate").value,
+    ...Array.from(row.querySelectorAll("input,select"),field=>field.value)]);
 }
-
-function openUploadWhatsApp(phone, message) {
-  const target = phone
-    ? `https://wa.me/${phone}?text=${encodeURIComponent(message)}`
-    : `https://wa.me/?text=${encodeURIComponent(message)}`;
-  window.open(target, "_blank", "noopener,noreferrer");
+function sendSavedEntry(button){
+  const row=button.closest(".manual-entry-row"), saved=savedEntryRows.get(row);
+  const valid=()=>row.isConnected&&saved?.signature===entrySignature(row);
+  if(!saved||!valid())return showToast("Save this exact row before sharing.");
+  return shareSavedDocument("entry",saved.id,valid);
 }
-
-function buildDealerWhatsAppMessage(row, workingDate, oldBalance = 0) {
-  const amount = calculateManualRowAmount(row.kgs, row.rate_per_kg);
-  return [
-    `Dealer Purchase - ${formatProcessDayDisplayDate(workingDate)}`,
-    `Dealer: ${formatManualEntryValue(row.dealer)}`,
-    `Bill No: ${formatManualEntryValue(row.bill_no)}`,
-    `Hen Type: ${formatManualEntryValue(row.hen_type)}`,
-    `NAG: ${formatManualEntryValue(row.nag, "0")}`,
-    `Kgs: ${formatManualEntryValue(row.kgs, "0")}`,
-    `Rate/kg: ${formatManualEntryValue(row.rate_per_kg, "0")}`,
-    `Amount: Rs ${formatManualCurrency(amount)}`,
-    `Balance: Rs ${formatManualCurrency(oldBalance)}`,
-    `Transport NAG: ${formatManualEntryValue(row.transport_mortality_nag, "0")}`,
-    `Transport KG: ${formatManualEntryValue(row.transport_mortality_weight, "0")}`
-  ].join("\n");
-}
-
-function buildVendorWhatsAppMessage(row, workingDate, oldBalance = 0) {
-  const amount = calculateManualRowAmount(row.kgs, row.rate_per_kg);
-  return [
-    `Vendor Sale - ${formatProcessDayDisplayDate(workingDate)}`,
-    `Vendor: ${formatManualEntryValue(row.vendor)}`,
-    `Old Balance: Rs ${formatManualCurrency(oldBalance)}`,
-    `Category: ${formatManualEntryValue(row.category)}`,
-    `Hen Type: ${formatManualEntryValue(row.hen_type)}`,
-    `NAG: ${formatManualEntryValue(row.nag, "0")}`,
-    `Kgs: ${formatManualEntryValue(row.kgs, "0")}`,
-    `Rate/kg: ${formatManualEntryValue(row.rate_per_kg, "0")}`,
-    `Amount: Rs ${formatManualCurrency(amount)}`
-  ].join("\n");
-}
-
-async function sendDealerEntryOnWhatsApp(button) {
-  const workingDate = document.getElementById("uploadWorkingDate")?.value;
-  const row = button?.closest(".manual-entry-row");
-  if (!workingDate || !row) {
-    showToast("Select working date first");
-    return;
-  }
-
-  const payload = {
-    dealer: row.querySelector(".dealerParty")?.value.trim(),
-    bill_no: row.querySelector(".dealerBillNo")?.value.trim(),
-    hen_type: row.querySelector(".dealerItem")?.value.trim(),
-    nag: row.querySelector(".dealerNag")?.value,
-    kgs: row.querySelector(".dealerWeight")?.value,
-    rate_per_kg: row.querySelector(".dealerRate")?.value,
-    transport_mortality_nag: row.querySelector(".dealerTransportMortalityNag")?.value,
-    transport_mortality_weight: row.querySelector(".dealerTransportMortalityWeight")?.value
-  };
-
-  if (!payload.dealer) {
-    showToast("Enter dealer name first");
-    return;
-  }
-
-  const party = await fetchUploadPartyDetails(payload.dealer);
-  if (!party.phone) {
-    showToast("Dealer phone number not found");
-    return;
-  }
-
-  openUploadWhatsApp(party.phone, buildDealerWhatsAppMessage(payload, workingDate, party.balance));
-  showToast("WhatsApp opened for dealer");
-}
-
-async function sendVendorEntryOnWhatsApp(button) {
-  const workingDate = document.getElementById("uploadWorkingDate")?.value;
-  const row = button?.closest(".manual-entry-row");
-  if (!workingDate || !row) {
-    showToast("Select working date first");
-    return;
-  }
-
-  const payload = {
-    vendor: row.querySelector(".vendorParty")?.value.trim(),
-    category: row.querySelector(".vendorCategory")?.value.trim(),
-    hen_type: row.querySelector(".vendorItem")?.value.trim(),
-    nag: row.querySelector(".vendorNag")?.value,
-    kgs: row.querySelector(".vendorWeight")?.value,
-    rate_per_kg: row.querySelector(".vendorRate")?.value
-  };
-
-  if (!payload.vendor) {
-    showToast("Enter vendor name first");
-    return;
-  }
-
-  const party = await fetchUploadPartyDetails(payload.vendor);
-  if (!party.phone) {
-    showToast("Vendor phone number not found");
-    return;
-  }
-
-  openUploadWhatsApp(party.phone, buildVendorWhatsAppMessage(payload, workingDate, party.balance));
-  showToast("WhatsApp opened for vendor");
-}
+function sendVendorEntryOnWhatsApp(button){return sendSavedEntry(button);}
+function sendDealerEntryOnWhatsApp(button){return sendSavedEntry(button);}
 
 async function submitManualEntries(endpoint, rows, label) {
   const workingDate = document.getElementById("uploadWorkingDate")?.value;
@@ -669,6 +559,10 @@ async function submitManualEntries(endpoint, rows, label) {
     return;
   }
 
+  const holder={"/entries/vendor":"vendor","/entries/dealer":"dealer"}[endpoint];
+  const submitted=holder?Array.from(document.querySelectorAll("#"+holder+"EntryRows .manual-entry-row"))
+    .filter(row=>[...row.querySelectorAll("."+holder+"Party, ."+holder+"Item, ."+holder+"Weight, ."+holder+"Rate, .dealerTransportMortalityNag, .dealerTransportMortalityWeight")].some(el=>el.value.trim()))
+    .map(row=>({row,signature:entrySignature(row)})):[];
   toggleButtons(true);
   setUploadStatus("info", `Saving ${label.toLowerCase()}...`);
 
@@ -686,6 +580,10 @@ async function submitManualEntries(endpoint, rows, label) {
       return;
     }
 
+    if(holder && submitted.length===rows.length)submitted.forEach(({row,signature},i)=>{
+      const id=data.saved_ids?.[i+1];
+      if(id)savedEntryRows.set(row,{signature,id});
+    });
     const skipped = data.rows_skipped ? `, ${data.rows_skipped} skipped` : "";
     showToast(`${label}: ${data.rows_inserted} rows${skipped}`);
     setUploadStatus(data.errors?.length ? "warning" : "success", `${label}: ${data.rows_inserted} rows${skipped}`, data.errors || []);

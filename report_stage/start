@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+test "$(git branch --show-current)" = codex/report-centre
+test ! -e .env
+test -z "${DATABASE_URL:-}"
+exec env -i HOME="$HOME" PATH=/usr/bin:/bin KNP_CLEAN=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH="$HOME/.knp-reports/lib" "$HOME/.knp-phase0/env/bin/python" -m report_stage.server

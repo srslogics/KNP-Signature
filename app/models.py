@@ -27,6 +27,13 @@ class Outlet(Base):
     created_at = Column(TIMESTAMP, server_default=func.now())
 
 
+class PartyOutlet(Base):
+    """Directory membership for named parties with no postings yet."""
+    __tablename__ = "party_outlets"
+    outlet_id = Column(UUID(as_uuid=True), ForeignKey("outlets.id"), primary_key=True)
+    party_id = Column(UUID(as_uuid=True), ForeignKey("parties.id"), primary_key=True)
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -276,3 +283,14 @@ class PaymentReceipt(Base):
     __table_args__ = (
         UniqueConstraint("date", "outlet_id", "receipt_number", name="unique_payment_receipt_number_per_day"),
     )
+
+
+class ReportEvent(Base):
+    __tablename__ = "report_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    actor = Column(UUID(as_uuid=True), nullable=False)
+    outlet = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    reference = Column(String, nullable=False)
+    created_at = Column(TIMESTAMP, server_default=func.now())

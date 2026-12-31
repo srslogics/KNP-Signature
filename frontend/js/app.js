@@ -522,6 +522,7 @@ function setDailyEntryWorkspace(mode) {
 }
 
 function loadPage(page) {
+    if (typeof resetReport === "function") resetReport();
     if (!currentUser) {
       renderLoginScreen(authNeedsSetup);
       return;
@@ -1385,12 +1386,12 @@ function loadPage(page) {
 
           <div class="card filter toolbar daily-sheet-toolbar">
             <div class="daily-sheet-filter-group">
-              <label class="form-field"><span>Sheet</span><select id="dailySheetType">
+              <label class="form-field"><span>Sheet</span><select id="dailySheetType" onchange="loadDailySheet()">
                   <option value="stock">Stock Sheet</option>
                   <option value="vendor">Vendor Balance Sheet</option>
                   <option value="dealer">Dealer Balance Sheet</option>
                 </select></label>
-              <label class="form-field"><span>Date</span><input type="date" id="dailySheetDate"></label>
+              <label class="form-field"><span>Date</span><input type="date" id="dailySheetDate" onchange="loadDailySheet()"></label>
             </div>
             <div class="daily-sheet-toolbar-actions">
               <button onclick="loadDailySheet()"><i data-lucide="refresh-cw"></i><span>Load Sheet</span></button>
@@ -1404,7 +1405,7 @@ function loadPage(page) {
               </div>
               <div class="section-head-actions">
                 <button onclick="downloadDailySheetExcel()"><i data-lucide="sheet"></i><span>Excel</span></button>
-                <button onclick="window.print()"><i data-lucide="printer"></i><span>Print</span></button>
+                <button onclick="printDailySheet()"><i data-lucide="printer"></i><span>Print</span></button>
               </div>
             </div>
 
@@ -1417,6 +1418,7 @@ function loadPage(page) {
 
       {
         document.getElementById("dailySheetDate").value = formatDateInput(new Date());
+        if(!isOwner())document.querySelector('.daily-sheet-card .section-head-actions')?.remove();
         loadDailySheet();
       }
     }
@@ -1560,13 +1562,13 @@ function loadPage(page) {
           <div class="section">
             <div class="section-head">
               <div>
-                <h2>Create a Report</h2>
+                <h2>Report Centre</h2><p>Review the customer, outlet and figures before sharing.</p>
               </div>
             </div>
             <div class="report-form">
               <label class="form-field"><span>Report</span><select id="reportType" onchange="toggleReportFields()">
                   <option value="ledger">Party Ledger</option>
-                  <option value="transactions">All Transactions</option>
+                  <option value="transactions">Transactions</option>
                   <option value="summary">Financial Summary</option>
                   <option value="outstanding">Outstanding Balances</option>
                   <option value="inventory">Inventory & Leakage</option>
@@ -1587,10 +1589,11 @@ function loadPage(page) {
             </div>
 
             <div class="report-actions">
-              <button onclick="downloadReport('excel')"><i data-lucide="sheet"></i><span>Excel</span></button>
-              <button onclick="downloadReport('pdf')"><i data-lucide="file-text"></i><span>PDF</span></button>
-              <button type="button" id="shareReportImageButton" onclick="shareReportImage()"><i data-lucide="share-2"></i><span>Share Image</span></button>
+              <button id="reportReview" onclick="reviewReport()">Preview report</button>
+              ${isOwner()?'<button onclick="reportHistory()">Recent activity</button>':''}
             </div>
+            <p id="reportStatus" role="status"></p>
+            <div id="reportPreview"></div>
           </div>
 
         </div>
@@ -1603,6 +1606,8 @@ function loadPage(page) {
         document.getElementById("reportStartDate").value = formatDateInput(past);
         document.getElementById("reportEndDate").value = formatDateInput(today);
         document.getElementById("reportDate").value = formatDateInput(today);
+        if(!isOwner())document.querySelectorAll('#reportType option:nth-child(n+3)').forEach(o=>o.remove());
+        document.querySelector('.report-form').addEventListener('input',resetReport);
         toggleReportFields();
       }
     }

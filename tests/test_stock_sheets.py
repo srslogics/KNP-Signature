@@ -347,7 +347,8 @@ def test_inventory_exports_preserve_missing_counts_and_kg_precision(db, endpoint
     assert bb["Leakage Kg"] is None
     pdf = endpoints["export_report"]("inventory", file_format="pdf", date=str(DAY), db=db, scope=scope(o))
     assert pdf.body.startswith(b"%PDF-")
-    assert b"98.763" in pdf.body
+    from pypdf import PdfReader
+    assert "98.763" in PdfReader(BytesIO(pdf.body)).pages[0].extract_text()
     assert endpoints["pdf_format_value"]("Mortality Kg", 1.237) == "1.237"
 
 

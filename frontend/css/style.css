@@ -4313,3 +4313,16 @@ button:focus-visible {
   text-align: left;
 }
 #actualStockRows input { min-width: 0; width: 100%; }
+
+#reportPreview {overflow-wrap:anywhere;line-height:1.65;min-width:0}
+#reportPreview .report-actions {display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}
+#reportStatus {font-weight:700;color:#22563f}
+.report-scroll {overflow:auto;max-height:60vh;border:1px solid #dae4dd}
+.report-scroll table {min-width:100%;width:max-content;font-variant-numeric:tabular-nums}
+.report-scroll :is(td,th) {padding:10px;white-space:normal;max-width:350px}
+.report-scroll th {position:sticky;top:0;background:#174e41;color:white;z-index:1}
+.report-pages {max-height:72vh;overflow:auto}
+.report-pages img {width:100%;display:block;border:1px solid #dbe5de}
+.report-pages section {padding:10px;background:#eef4f1;margin:10px 0}
+.report-pages button {margin:8px 6px 2px 0}
+@media print {thead{display:table-header-group} tr{break-inside:avoid} .daily-sheet-toolbar-actions,.section-head-actions{display:none!important}}

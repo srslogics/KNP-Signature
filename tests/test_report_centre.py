@@ -1,0 +1,105 @@
+from datetime import date, datetime
+from io import BytesIO
+from zipfile import ZipFile
+from uuid import uuid4
+
+from openpyxl import load_workbook
+from pypdf import PdfReader
+from app import models as m
+from app.report_checks import reconciles
+from app.report_layout import images
+from tests.test_stock_sheets import outlet,scope,txn
+
+
+def client(db,shop,name,amount):
+    p=m.Party(name=name,type="VENDOR")
+    db.add(p)
+    db.flush()
+    db.add(m.PartyAlias(party_id=p.id,alias=name,normalized_alias=name.lower().replace(" ","")))
+    txn(db,shop,"SALE",amount=amount,party_id=p.id,date=date(2026,12,30))
+    return p
+
+
+def test_private_customer_statement(db,endpoints):
+    shop,other=outlet(db),outlet(db)
+    p=client(db,shop,"Test Raj",320)
+    client(db,shop,"Test Raju",800)
+    client(db,other,"South",100)
+    def report(kind,name,**kw):
+        return endpoints["export_report"](kind,"json",party=name,end_date="2026-12-30",
+                                          db=db,scope=scope(shop),**kw)
+    for kind in ("ledger","transactions"):
+        for partial in ("T","Test Ra","South","%_"):
+            assert "error" in report(kind,partial)
+    result=report("transactions",p.name)
+    assert [r["Party"] for r in result["rows"]]==["Test Raj"]
+    assert report("ledger",p.name)["rows"][-1]["Net"]==320
+    txn(db,shop,"SALE",party_id=p.id,amount=30,date=date(2026,12,30))
+    assert "error" in report("transactions",p.name,revision=result["revision"])
+    assert "error" in report("summary",None,user=m.User(role="STAFF"))
+    assert "error" in report("outstanding",None,handoff="whatsapp")
+    assert report("outstanding",None,start_date="2026-12-29")["meta_rows"][0].count("As of 2026-12-30")==1
+    txn(db,shop,"SALE",party_id=p.id,amount=5,date=date(2026,12,30),source_ref=f"retail-bill:{uuid4()}:1")
+    assert "reconcile" in report("ledger",p.name)["error"]
+
+
+def test_layout(endpoints):
+    cols=["Date","Sales","Purchase","Profit","Adjusted Profit","Payment Received","Payment Paid","Opening"]
+    rows=[dict(Date="31/12/2026",Sales=2055576.23) for _ in range(125)]
+    pdf=endpoints["build_simple_pdf"]("राजू",cols,rows,["North outlet"])
+    pages=PdfReader(BytesIO(pdf)).pages
+    assert len(pages)>1
+    texts=[p.extract_text() for p in pages]
+    assert all("North outlet" in t and "Page " in t for t in texts)
+    assert sum(t.count("20,55,576.23") for t in texts)==125
+    with ZipFile(BytesIO(images(pdf))) as z:
+        assert len(z.namelist())==len(pages)
+        assert all(z.read(n).startswith(b"\x89PNG") for n in z.namelist())
+    x=endpoints["report_response"]([{"Party":"=1+1","Details":"detail "*15}],
+                                   ["Party","Details"],"report","excel","Test")
+    sheet=load_workbook(BytesIO(x.body)).active
+    assert sheet["A3"].data_type=="s" and sheet["B3"].alignment.wrap_text
+    assert sheet.page_setup.fitToWidth==1
+
+
+def test_historical_receipt_and_bill(db,endpoints):
+    shop=outlet(db)
+    party=client(db,shop,"Example",200)
+    day=date(2026,12,31)
+    base=dict(date=day,party_id=party.id,outlet_id=shop.id)
+    bill=m.RetailBill(**base,bill_number="12",total_amount=300,paid_amount=50,outstanding_amount=250)
+    receipt=m.PaymentReceipt(**base,receipt_number="13",direction="RECEIVED",amount=150)
+    db.add_all([bill,receipt])
+    db.flush()
+    for hour,kind,value,ref,num in [(9,"SALE",300,f"retail-bill:{bill.id}:1","12"),
+                                   (10,"PAYMENT",50,f"retail-payment:{bill.id}","12"),
+                                   (11,"PAYMENT",150,f"payment-receipt:{receipt.id}","13"),
+                                   (12,"SALE",100,"","14")]:
+        db.add(m.Transaction(**base,type=kind,amount=value,source_ref=ref,bill_number=num,
+               created_at=datetime(2026,12,31,hour),category="RECEIVED" if kind=="PAYMENT" else "RETAIL"))
+    db.commit()
+    assert endpoints["document_balances"](db,bill)==(200,450)
+    assert endpoints["document_balances"](db,receipt,True)==(450,300)
+
+
+def test_ledger_mismatch():
+    assert not reconciles({"balance":5},{"balance":8},[dict(delta=2,balance=7)],False)
+
+
+def test_saved_manual_entry_rechecks_contact(db,endpoints):
+    shop=outlet(db)
+    user=m.User(id=uuid4(),role="OWNER")
+    p=client(db,shop,"Buyer",320)
+    p.phone="9000000000"
+    db.commit()
+    result=endpoints["create_vendor_entries"]({"rows":[dict(vendor=p.name,hen_type="BB",
+        nag=1,kgs=3,rate_per_kg=130)]},"2026-12-31",db,shop)
+    key=result["saved_ids"]["1"]
+    def preview(**kwargs):
+        return endpoints["share_document"](dict(id=key,kind="entry",**kwargs),db,user,scope(shop),shop)
+    first=preview()
+    assert first["document"]["old_balance"]==320 and first["document"]["total"]==390
+    assert preview(revision=first["revision"])["phone"]==p.phone
+    p.phone="9000000001"
+    db.commit()
+    assert "error" in preview(revision=first["revision"])

@@ -179,6 +179,13 @@ def ensure_database_schema():
             )
         """))
         conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS party_outlets (
+                outlet_id UUID REFERENCES outlets(id),
+                party_id UUID REFERENCES parties(id),
+                PRIMARY KEY (outlet_id, party_id)
+            )
+        """))
+        conn.execute(text("""
             CREATE TABLE IF NOT EXISTS party_aliases (
                 id UUID PRIMARY KEY,
                 alias VARCHAR,
@@ -484,7 +491,6 @@ def ensure_database_schema():
 def ensure_outlet_access_defaults():
     db = SessionLocal()
     try:
-        default_outlet = get_default_outlet(db)
         all_outlets = db.query(models.Outlet).filter(
             func.lower(models.Outlet.is_active) == "true"
         ).all()
@@ -497,7 +503,8 @@ def ensure_outlet_access_defaults():
                     models.UserOutletAccess.user_id == user.id
                 ).all()
             }
-            required_outlets = all_outlets if role == ROLE_OWNER else ([] if existing_ids else [default_outlet])
+            # Explicitly revoked staff grants must stay revoked across restarts.
+            required_outlets = all_outlets if role == ROLE_OWNER else []
             for outlet in required_outlets:
                 if str(outlet.id) in existing_ids:
                     continue
@@ -674,6 +681,8 @@ def get_outlet_scope(
     role = (user.role or ROLE_STAFF).upper()
     requested = str(x_outlet_id or "").strip()
 
+    if role != ROLE_OWNER:
+        db.info["staff_request"] = True
     if role == ROLE_OWNER and requested.upper() == ALL_OUTLETS_TOKEN:
         return {"mode": "all", "outlets": accessible_outlets, "selected": None}
 
@@ -686,7 +695,9 @@ def get_outlet_scope(
     return {"mode": "single", "outlets": accessible_outlets, "selected": accessible_outlets[0]}
 
 
-def get_current_outlet(scope=Depends(get_outlet_scope)):
+def get_current_outlet(scope=Depends(get_outlet_scope), db: Session = Depends(get_db)):
+    if db.info.get("staff_request"):
+        db.info["write_scope"] = scope
     outlet = scope.get("selected")
     if not outlet:
         raise HTTPException(status_code=400, detail="Select one outlet for this action")
@@ -721,6 +732,7 @@ def outlet_scope_filter(model, scope):
 
 
 ensure_database_schema()
+models.ReportEvent.__table__.create(engine, checkfirst=True)
 ensure_outlet_access_defaults()
 
 app.add_middleware(
@@ -758,7 +770,10 @@ async def auth_middleware(request, call_next):
     if identity is None:
         return JSONResponse(status_code=401, content={"error": "Authentication required"})
     request.state.authenticated_user, request.state.authenticated_outlets = identity
-    return await call_next(request)
+    response = await call_next(request)
+    if path.startswith(("/reports/","/daily-sheet")):
+        response.headers["Cache-Control"]="private, no-store"
+    return response
 
 @app.get("/")
 def root():
@@ -1604,6 +1619,14 @@ def report_response(rows, columns, filename, file_format, title, meta_rows=None)
             "meta_rows": meta_rows or []
         }
 
+    if file_format == "images":
+        from app.report_layout import images
+        from zipfile import ZipFile
+        from base64 import b64encode
+        content = build_simple_pdf(title, columns, rows, meta_rows)
+        with ZipFile(BytesIO(images(content))) as archive:
+            return {"pages":[b64encode(archive.read(n)).decode() for n in archive.namelist()]}
+
     if file_format == "excel":
         output = BytesIO()
         workbook = Workbook()
@@ -1628,7 +1651,7 @@ def report_response(rows, columns, filename, file_format, title, meta_rows=None)
             bottom=Side(style="medium", color="C9A86A"),
         )
 
-        title_cell = sheet.cell(row=1, column=1, value=title)
+        title_cell = sheet.cell(row=1, column=1, value="KNP Signature   /   "+title)
         title_cell.font = Font(size=14, bold=True)
         title_cell.fill = title_fill
         title_cell.alignment = Alignment(horizontal="left", vertical="center")
@@ -1708,6 +1731,33 @@ def report_response(rows, columns, filename, file_format, title, meta_rows=None)
             width = min(max(len(value) for value in values) + 2, width_cap)
             sheet.column_dimensions[get_column_letter(index)].width = max(width, 11)
 
+        from textwrap import wrap
+        from app.report_layout import MONEY
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_A3 if len(columns)>10 else sheet.PAPERSIZE_A4
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
+        sheet.print_title_rows = f"1:{header_row}"
+        sheet.oddFooter.center.text = "KNP Signature   |   Page &P of &N"
+        for idx, col in enumerate(columns,1):
+            sheet.column_dimensions[get_column_letter(idx)].width = (
+                46 if col=="Details" else 32 if col in ("Party","Party Name","Goods","Section") else
+                24 if col in MONEY else max(16,len(col)+5))
+        for cells in sheet.iter_rows():
+            lines = 1
+            for cell in cells:
+                if cell.value is None:
+                    continue
+                if isinstance(cell.value,str):
+                    cell.data_type = "s"
+                    width = (sum(x.width for x in sheet.column_dimensions.values()) if cell.row<header_row
+                             else sheet.column_dimensions[cell.column_letter].width)
+                    lines = max(lines,sum(max(1,len(wrap(part,int(width*.73)))) for part in cell.value.splitlines()))
+                    cell.alignment = Alignment(wrap_text=True,vertical="center")
+                elif cell.row>header_row and columns[cell.column-1] in MONEY:
+                    cell.number_format = '"₹"#,##0.00'
+            sheet.row_dimensions[cells[0].row].height=max(25,18*lines+6)
         sheet.freeze_panes = f"A{header_row + 1}"
         sheet.sheet_view.showGridLines = False
         if columns:
@@ -1767,184 +1817,9 @@ def pdf_format_value(column, value):
     return str(value)
 
 
-def pdf_fit_text(value, width, font_size):
-    text = str(value or "")
-    approx_char_width = max(font_size * 0.52, 1)
-    max_chars = max(int(width / approx_char_width), 1)
-    if len(text) <= max_chars:
-        return text
-    if max_chars <= 3:
-        return text[:max_chars]
-    return text[:max_chars - 3] + "..."
-
-
-def pdf_column_widths(columns, usable_width):
-    weights = {
-        "Date": 1.2,
-        "Adjusted Profit": 1.5,
-        "Type": 1.3,
-        "Bill No": 0.9,
-        "Category": 1.5,
-        "Item": 1.2,
-        "NAG": 0.7,
-        "KGS": 0.9,
-        "Rate": 0.9,
-        "Mode": 0.9,
-        "Amount": 1.1,
-        "Balance": 1.1,
-    }
-    raw = [weights.get(column, 1.0) for column in columns]
-    total = sum(raw) or 1
-    return [(weight / total) * usable_width for weight in raw]
-
-
-def pdf_text_line(x, y, text, font="F1", size=9, color=(0.18, 0.14, 0.10)):
-    return f"BT /{font} {size} Tf {color[0]:.3f} {color[1]:.3f} {color[2]:.3f} rg 1 0 0 1 {x:.2f} {y:.2f} Tm ({pdf_escape(text)}) Tj ET"
-
-
-def pdf_rect(x, y, width, height, fill=None, stroke=None, line_width=0.6):
-    ops = []
-    if fill:
-        ops.append(f"{fill[0]:.3f} {fill[1]:.3f} {fill[2]:.3f} rg")
-    if stroke:
-        ops.append(f"{stroke[0]:.3f} {stroke[1]:.3f} {stroke[2]:.3f} RG")
-        ops.append(f"{line_width:.2f} w")
-    paint = "B" if fill and stroke else ("f" if fill else "S")
-    ops.append(f"{x:.2f} {y:.2f} {width:.2f} {height:.2f} re {paint}")
-    return "\n".join(ops)
-
-
 def build_simple_pdf(title, columns, rows, meta_rows=None):
-    landscape = len(columns) > 8
-    page_width, page_height = (842, 595) if landscape else (595, 842)
-    margin_x = 24
-    margin_top = 26
-    margin_bottom = 24
-    usable_width = page_width - (margin_x * 2)
-    row_height = 18
-    header_height = 20
-    title_gap = 26
-    meta_gap = 18
-    font_size = 7 if landscape else 8
-    col_widths = pdf_column_widths(columns, usable_width)
-    number_columns = {"Amount", "Balance", "Rate", "Sales", "Purchase", "Profit", "Adjusted Profit", "Payment Received", "Payment Paid", "Opening", "Receivable", "Payable", "Net Outstanding", "Old Bal", "Purchases", "Payment", "Total", "KGS", "Kg", "Opening Kg", "Purchase Kg", "Sales Kg", "Expected Kg", "Actual Kg", "Leakage Kg", "Weight", "NAG", "Nag"}
-    number_columns.update({"Bill Amount", "Paid", "Outstanding", "Live Cut Kg", "Mortality Kg", "Opening NAG", "Actual NAG"})
-
-    objects = {
-        1: "<< /Type /Catalog /Pages 2 0 R >>",
-        3: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        4: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
-    }
-    page_refs = []
-    next_ref = 5
-
-    def draw_header(commands, y):
-        x = margin_x
-        for index, column in enumerate(columns):
-            width = col_widths[index]
-            commands.append(pdf_rect(x, y - header_height, width, header_height, fill=(0.929, 0.906, 0.859), stroke=(0.839, 0.780, 0.682)))
-            commands.append(pdf_text_line(x + 4, y - 13, pdf_fit_text(column, width - 8, 8), font="F2", size=8, color=(0.29, 0.23, 0.15)))
-            x += width
-        return y - header_height
-
-    def new_page(first_page=False):
-        commands = []
-        y = page_height - margin_top
-        commands.append(pdf_rect(margin_x, y - 18, usable_width, 18, fill=(0.969, 0.949, 0.910), stroke=(0.839, 0.780, 0.682), line_width=0.8))
-        commands.append(pdf_text_line(margin_x + 6, y - 13, title, font="F2", size=12, color=(0.20, 0.15, 0.10)))
-        y -= title_gap
-
-        if first_page:
-            for meta in meta_rows or []:
-                commands.append(pdf_rect(margin_x, y - 14, usable_width, 14, fill=(0.984, 0.973, 0.945), stroke=None))
-                commands.append(pdf_text_line(margin_x + 4, y - 10, pdf_fit_text(meta, usable_width - 8, 8), font="F2", size=8, color=(0.28, 0.22, 0.14)))
-                y -= meta_gap
-            if meta_rows:
-                y -= 6
-
-        y = draw_header(commands, y)
-        return commands, y
-
-    if not rows:
-        rows = [{column: ("No records found" if index == 0 else "") for index, column in enumerate(columns)}]
-
-    page_index = 0
-    commands, current_y = new_page(first_page=True)
-    page_index += 1
-
-    for row in rows:
-        if current_y - row_height < margin_bottom:
-            page_ref = next_ref + 1
-            stream = "\n".join(commands)
-            content_ref = next_ref
-            objects[content_ref] = f"<< /Length {len(stream.encode('latin-1', errors='replace'))} >>\nstream\n{stream}\nendstream"
-            next_ref += 1
-            objects[page_ref] = (
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] "
-                f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_ref} 0 R >>"
-            )
-            next_ref += 1
-            page_refs.append(page_ref)
-            commands, current_y = new_page(first_page=False)
-            page_index += 1
-
-        row_label = str(row.get("Type", "") or row.get(columns[0], "")).strip().lower() if columns else ""
-        is_summary_row = row_label in ["closing balance", "total"]
-        is_alt_row = (len(page_refs) + len(commands)) % 2 == 0
-        fill = (0.953, 0.886, 0.745) if is_summary_row else ((0.988, 0.980, 0.961) if is_alt_row else None)
-        stroke = (0.788, 0.659, 0.416) if is_summary_row else (0.839, 0.780, 0.682)
-        x = margin_x
-        for index, column in enumerate(columns):
-            width = col_widths[index]
-            commands.append(pdf_rect(x, current_y - row_height, width, row_height, fill=fill, stroke=stroke, line_width=0.8 if is_summary_row else 0.5))
-            display = pdf_format_value(column, row.get(column, ""))
-            fitted = pdf_fit_text(display, width - 8, font_size)
-            if column in number_columns:
-                approx_width = len(fitted) * font_size * 0.50
-                text_x = max(x + 4, x + width - approx_width - 4)
-            else:
-                text_x = x + 4
-            color = (0.66, 0.27, 0.26) if column in ["Amount", "Balance"] and str(display).startswith("Rs -") else (0.20, 0.15, 0.10)
-            commands.append(pdf_text_line(text_x, current_y - 12, fitted, font="F2" if is_summary_row else "F1", size=font_size, color=color))
-            x += width
-        current_y -= row_height
-
-    stream = "\n".join(commands)
-    content_ref = next_ref
-    objects[content_ref] = f"<< /Length {len(stream.encode('latin-1', errors='replace'))} >>\nstream\n{stream}\nendstream"
-    next_ref += 1
-    page_ref = next_ref
-    objects[page_ref] = (
-        f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width} {page_height}] "
-        f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_ref} 0 R >>"
-    )
-    next_ref += 1
-    page_refs.append(page_ref)
-
-    objects[2] = (
-        "<< /Type /Pages /Kids ["
-        + " ".join(f"{ref} 0 R" for ref in page_refs)
-        + f"] /Count {len(page_refs)} >>"
-    )
-
-    pdf = "%PDF-1.4\n"
-    offsets = [0]
-    for index in sorted(objects):
-        value = objects[index]
-        offsets.append(len(pdf.encode("latin-1")))
-        pdf += f"{index} 0 obj\n{value}\nendobj\n"
-
-    xref_offset = len(pdf.encode("latin-1"))
-    max_ref = max(objects)
-    pdf += f"xref\n0 {max_ref + 1}\n0000000000 65535 f \n"
-    for offset in offsets[1:]:
-        pdf += f"{offset:010d} 00000 n \n"
-    pdf += f"trailer\n<< /Size {max_ref + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF"
-    return pdf.encode("latin-1", errors="replace")
-
-
-def pdf_escape(value):
-    return str(value).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    from app.report_layout import pdf
+    return pdf(title,columns,rows,meta_rows or [],pdf_format_value)
 
 
 def parse_report_dates(start_date, end_date):
@@ -1991,6 +1866,8 @@ def append_daily_sheet_goods_rows(export_rows, section_name, section):
 
 
 def build_daily_sheet_export_report(sheet_payload, sheet_type, target_date):
+    context = [sheet_payload.get("outlet_label","Single outlet")+"   /   Internal   /   "+
+               datetime.now(BUSINESS_TIMEZONE).strftime("%d %b %Y %H:%M IST")]
     if sheet_type in ["vendor", "dealer"]:
         business_label = "Sales" if sheet_type == "vendor" else "Purchases"
         rows = [{
@@ -2002,7 +1879,7 @@ def build_daily_sheet_export_report(sheet_payload, sheet_type, target_date):
             rows, ["Party Name", "Old Bal", business_label, "Payment", "Balance"],
             safe_filename(f"{sheet_type}_balance_sheet_{target_date}"), "excel",
             sheet_payload.get("title") or "Balance Sheet",
-            meta_rows=[f"Date: {format_export_date(target_date)}"],
+            meta_rows=context+[f"Date: {format_export_date(target_date)}"],
         )
 
     rows = []
@@ -2041,7 +1918,7 @@ def build_daily_sheet_export_report(sheet_payload, sheet_type, target_date):
                      "Outstanding": credit_total.get("outstanding_amount")})
     columns = ["Section", "Goods", "NAG", "Weight", "Rate", "Total", "Party", "Bill No",
                "Bill Amount", "Paid", "Outstanding", "Mode"]
-    meta = [f"Date: {format_export_date(target_date)}", "Stock basis: Live birds"]
+    meta = context+[f"Date: {format_export_date(target_date)}", "Stock basis: Live birds"]
     if sheet_payload.get("stock_warning"):
         meta.append(sheet_payload["stock_warning"])
     return report_response(rows, columns, f"stock_sheet_{target_date}", "excel", "Stock Sheet", meta_rows=meta)
@@ -2298,6 +2175,59 @@ def current_party_balances(db, party_id, scope):
     return build_ledger(db, txns, as_of=as_of, balances_only=True)[0]
 
 
+def document_balances(db, doc, receipt=False):
+    """Replay through the referenced posting, including only earlier same-day events."""
+    if not doc.party_id:
+        return None
+    scope={"mode":"single","outlet_id":doc.outlet_id}
+    tx=models.Transaction
+    query=db.query(tx).filter_by(party_id=doc.party_id,outlet_id=doc.outlet_id)
+    refs = [f"payment-receipt:{doc.id}"] if receipt else [f"retail-bill:{doc.id}:",f"retail-payment:{doc.id}"]
+    rows=query.filter(tx.date==doc.date).order_by(tx.created_at,tx.id).all()
+    matched=[i for i,t in enumerate(rows) if any((t.source_ref or "").startswith(ref) for ref in refs)]
+    if not matched:
+        return None
+    if receipt:
+        row=rows[matched[0]]
+        if len(matched)!=1 or (row.type,row.category,row.amount,row.bill_number)!=(
+                "PAYMENT",doc.direction,doc.amount,doc.receipt_number):
+            return None
+    # Only replay the current day when fast opening totals are available.
+    mode=LEGACY_LEDGER if doc.party_id in PENDING_PARTY_IDS else ledger_mode_for_date(doc.date)
+    opening=quick_party_totals(db,doc.party_id,scope,doc.date-timedelta(days=1)) if (
+        mode==ACCOUNT_LEDGER and doc.date>LEDGER_CUTOVER_DATE) else None
+    prior=[] if opening is not None else query.filter(tx.date<doc.date).all()
+    def at(index):
+        # Use the ledger's own ordering and cutover rules, including synthetic opening entries.
+        same=prior+rows[:index]
+        balances=build_ledger(db,same,opening_balances=opening,mode=mode,as_of=doc.date,balances_only=True)[0]
+        return float(payment_direction_balance(balances,doc.direction) if receipt else balances["balance"])
+    before,after=at(min(matched)),at(max(matched)+1)
+    if receipt and abs(before-float(doc.amount)-after)>0.000001:
+        return None
+    if not receipt and mode==ACCOUNT_LEDGER and (doc.outstanding_amount is None or abs(before+float(doc.outstanding_amount)-after)>0.000001):
+        return None
+    return before,after
+
+
+def bill_snapshot(db,bill,data):
+    pair=document_balances(db,bill)
+    data["old_balance"],data["party_balance"]=pair or (None,None)
+    data["balance_verified"]=bool(pair)
+    return data
+
+
+def receipt_snapshot(db,receipt):
+    pair=document_balances(db,receipt,True)
+    if pair:
+        data=serialize_payment_receipt(receipt,pair[1])
+        data.update(old_balance=pair[0],balance_verified=True)
+        return data
+    balances=current_party_balances(db,receipt.party_id,{"mode":"single","outlet_id":receipt.outlet_id})
+    return dict(serialize_payment_receipt(receipt,payment_direction_balance(balances,receipt.direction)),
+                balance_verified=False)
+
+
 def retail_party_balance_after(db: Session, party_id, outlet_id=None):
     if not party_id:
         return None
@@ -2435,6 +2365,11 @@ def get_or_create_party(
     ).filter(models.PartyAlias.normalized_alias == normalized).first()
 
     if party:
+        if db.info.get("staff_request") and not db.query(models.Party.id).filter(
+            models.Party.id == party.id,
+            party_visible(models.Party.id, db.info["write_scope"])
+        ).first():
+            raise HTTPException(status_code=403, detail="Ask the owner to verify this party")
         party_id = party.id
         update_party_details(party, party_type, phone, address)
     else:
@@ -2461,15 +2396,33 @@ def get_or_create_party(
     return party_id
 
 
-def get_party_by_name(db: Session, party_name: str):
-    normalized = normalize_party_name(party_name)
+def party_visible(column, scope):
+    # An indexed existence check avoids loading every outlet transaction.
+    return or_(*(
+        exists().where(and_(model.party_id == column, outlet_scope_filter(model, scope)))
+        for model in (models.Transaction, models.PartyOutlet)
+    ))
+
+
+def scoped_aliases(db, scope):
+    alias = models.PartyAlias
+    return db.query(alias).filter(party_visible(alias.party_id, scope))
+
+
+def match_scoped_alias(db, scope, normalized):
     if not normalized:
         return None
-
     alias = models.PartyAlias
-    parties = db.query(models.Party).join(alias, models.Party.id == alias.party_id)
-    exact = parties.filter(alias.normalized_alias == normalized).first()
-    return exact or parties.filter(alias.normalized_alias.contains(normalized)).first()
+    query = scoped_aliases(db, scope)
+    exact = query.filter(alias.normalized_alias == normalized).limit(2).all()
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    return None
+
+
+def get_party_by_name(db, party_name, scope):
+    alias = match_scoped_alias(db, scope, normalize_party_name(party_name))
+    return db.get(models.Party, alias.party_id) if alias else None
 
 
 def normalize_payment_direction(value: str):
@@ -2527,6 +2480,7 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one vendor row"}
 
+    saved_ids = {}
     inserted = 0
     skipped = 0
     errors = []
@@ -2564,8 +2518,9 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
                 skipped += 1
                 continue
 
+            entry_id=uuid4()
             db.add(models.Transaction(
-                date=target_date,
+                id=entry_id, date=target_date,
                 outlet_id=current_outlet.id,
                 party_id=party_id,
                 type="SALE",
@@ -2577,6 +2532,7 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
                 amount=weight * rate,
                 payment_mode="NA"
             ))
+            saved_ids[str(index)]=str(entry_id)
             seen_transactions.add(txn_key)
             inserted += 1
         except Exception as e:
@@ -2589,7 +2545,7 @@ def create_vendor_entries(payload: dict = Body(...), input_date: str = None, db:
         db.rollback()
         return {"error": "Saving vendor entries failed", "details": str(e)}
 
-    return upload_result(inserted, skipped, errors)
+    return upload_result(inserted, skipped, errors, {"saved_ids":saved_ids})
 
 
 @app.post("/entries/dealer")
@@ -2602,6 +2558,7 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one dealer row"}
 
+    saved_ids = {}
     inserted = 0
     skipped = 0
     errors = []
@@ -2647,8 +2604,9 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
                 skipped += 1
                 continue
 
+            entry_id=uuid4()
             db.add(models.Transaction(
-                date=target_date,
+                id=entry_id, date=target_date,
                 outlet_id=current_outlet.id,
                 party_id=party_id,
                 type="PURCHASE",
@@ -2661,6 +2619,7 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
                 payment_mode="NA",
                 bill_number=bill_number
             ))
+            saved_ids[str(index)]=str(entry_id)
             seen_transactions.add(txn_key)
 
             if transport_mortality_nag > 0 or transport_mortality_weight > 0:
@@ -2712,7 +2671,7 @@ def create_dealer_entries(payload: dict = Body(...), input_date: str = None, db:
         db.rollback()
         return {"error": "Saving dealer entries failed", "details": str(e)}
 
-    return upload_result(inserted, skipped, errors)
+    return upload_result(inserted, skipped, errors, {"saved_ids":saved_ids})
 
 
 @app.post("/entries/payment")
@@ -3883,7 +3842,8 @@ def get_party_ledger(
 ):
 
     # --- Validate party ---
-    party = db.query(models.Party).filter_by(id=party_id).first()
+    party = db.query(models.Party).filter_by(id=party_id).filter(
+        party_visible(models.Party.id, scope)).first()
     if not party:
         return {"error": "Party not found"}
 
@@ -3933,21 +3893,20 @@ def get_party_ledger(
     }
 
 @app.get("/party/search")
-def search_party(name: str, db: Session = Depends(get_db)):
+def search_party(name: str, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
 
     if not name or len(name.strip()) < 2:
         return {"results": []}
 
     normalized = normalize_party_name(name)
 
-    # --- Search aliases (limited for performance) ---
-    matching_ids = db.query(models.PartyAlias.party_id).filter(
-        models.PartyAlias.normalized_alias.contains(normalized)
-    ).limit(10)
-    parties = db.query(models.Party).filter(models.Party.id.in_(matching_ids)).all()
-
-    # --- Sort by name (better UX) ---
-    parties = sorted(parties, key=lambda x: x.name)
+    if len(normalized) < 2:
+        return {"results": []}
+    alias = models.PartyAlias
+    matching_ids = scoped_aliases(db, scope).with_entities(alias.party_id).filter(
+        alias.normalized_alias.contains(normalized, autoescape=True))
+    parties = db.query(models.Party).filter(models.Party.id.in_(matching_ids)).order_by(
+        models.Party.name, models.Party.id).limit(10).all()
 
     return {
         "results": [
@@ -3968,7 +3927,7 @@ def get_party_profile(name: str, db: Session = Depends(get_db), scope=Depends(ge
     if not name or len(name.strip()) < 2:
         return {"error": "Invalid party name"}
 
-    party = get_party_by_name(db, name)
+    party = get_party_by_name(db, name, scope)
     if not party:
         return {"error": "Party not found"}
 
@@ -3993,14 +3952,14 @@ def get_party_profile(name: str, db: Session = Depends(get_db), scope=Depends(ge
 
 
 @app.get("/party-directory")
-def list_party_directory(name: str | None = None, db: Session = Depends(get_db)):
-    query = db.query(models.Party)
+def list_party_directory(name: str | None = None, db: Session = Depends(get_db), scope=Depends(get_outlet_scope)):
+    query = db.query(models.Party).filter(party_visible(models.Party.id, scope))
     if name and len(name.strip()) >= 2:
         normalized = normalize_party_name(name)
         query = query.filter(
             or_(
-                models.Party.normalized_name.contains(normalized),
-                func.lower(models.Party.name).contains(name.strip().lower())
+                models.Party.normalized_name.contains(normalized, autoescape=True),
+                func.lower(models.Party.name).contains(name.strip().lower(), autoescape=True)
             )
         )
 
@@ -4020,7 +3979,8 @@ def list_party_directory(name: str | None = None, db: Session = Depends(get_db))
 
 
 @app.post("/party-directory")
-def save_party_directory(payload: dict = Body(...), db: Session = Depends(get_db)):
+def save_party_directory(payload: dict = Body(...), db: Session = Depends(get_db),
+                         scope=Depends(get_outlet_scope), outlet=Depends(get_current_outlet)):
     rows = payload.get("rows") or []
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return {"error": "Add at least one party"}
@@ -4043,14 +4003,21 @@ def save_party_directory(payload: dict = Body(...), db: Session = Depends(get_db
                 row_error(errors, index, "Enter party name")
                 continue
 
-            party = None
+            normalized = normalize_party_name(party_name)
+            if not normalized:
+                return {"error": "Invalid name"}
+            visible = db.query(models.Party).filter(party_visible(models.Party.id, scope))
+            exact = db.query(models.PartyAlias).filter_by(normalized_alias=normalized).first()
             if party_id_raw:
-                try:
-                    party = db.query(models.Party).filter_by(id=UUID(party_id_raw)).first()
-                except ValueError:
-                    party = None
-            if party is None:
-                party = get_party_by_name(db, party_name)
+                party = visible.filter_by(id=UUID(party_id_raw)).first()
+                if not party or (exact and exact.party_id != party.id):
+                    return {"error": "Party unavailable"}
+            elif exact:
+                party = visible.filter_by(id=exact.party_id).first()
+                if not party:
+                    return {"error": "Party unavailable"}
+            else:
+                party = None
             if party:
                 had_name = party.name
                 had_type = party.type or ""
@@ -4079,7 +4046,9 @@ def save_party_directory(payload: dict = Body(...), db: Session = Depends(get_db
                 ])
                 updated += 1 if changed else 0
             else:
-                get_or_create_party(db, party_name, party_type, {}, phone=phone, address=address)
+                new_id = get_or_create_party(db, party_name, party_type, {}, phone=phone, address=address)
+                db.add(models.PartyOutlet(outlet_id=outlet.id, party_id=new_id))
+                db.flush()
                 inserted += 1
         except Exception as e:
             skipped += 1
@@ -4117,20 +4086,22 @@ def get_ledger_by_name(
         return {"error": "Invalid ledger page"}
     normalized = normalize_party_name(name)
 
-    # --- Step 1: Try EXACT match first (important) ---
-    party = db.query(models.Party).join(
+    # Only resolve a single exact party in the selected scope.
+    parties = db.query(models.Party).join(
         models.PartyAlias, models.PartyAlias.party_id == models.Party.id
-    ).filter(models.PartyAlias.normalized_alias == normalized).first()
+    ).filter(models.PartyAlias.normalized_alias == normalized,
+             party_visible(models.Party.id, scope)).limit(2).all()
 
-    if party:
-        party_ids = [party.id]
+    party = parties[0] if len(parties) == 1 else None
+    if parties:
+        party_ids = [item.id for item in parties]
     elif len(normalized) < 2:
         return {"error": "Party not found"}
     else:
         # --- Step 2: Fuzzy match (limited results) ---
-        aliases = db.query(models.PartyAlias).filter(
-            models.PartyAlias.normalized_alias.contains(normalized)
-        ).limit(10).all()
+        aliases = scoped_aliases(db, scope).filter(
+            models.PartyAlias.normalized_alias.contains(normalized, autoescape=True)
+        ).with_entities(models.PartyAlias.party_id).distinct().limit(10).all()
 
         if not aliases:
             return {"error": "Party not found"}
@@ -4210,15 +4181,7 @@ def get_party_detail(name: str, db: Session = Depends(get_db), scope=Depends(get
         return {"error": "Invalid party name"}
 
     normalized = normalize_party_name(name)
-    alias = db.query(models.PartyAlias).filter(
-        models.PartyAlias.normalized_alias == normalized
-    ).first()
-
-    if not alias:
-        alias = db.query(models.PartyAlias).filter(
-            models.PartyAlias.normalized_alias.contains(normalized)
-        ).first()
-
+    alias = match_scoped_alias(db, scope, normalized)
     if not alias:
         return {"error": "Party not found"}
 
@@ -4249,8 +4212,140 @@ def get_party_detail(name: str, db: Session = Depends(get_db), scope=Depends(get
     }
 
 
+def report_outlet(scope):
+    return "All outlets" if scope["mode"]=="all" else getattr(scope.get("selected"),"name",str(resolve_scope_outlet_id(scope)))
+
+
+def report_event(db,user,scope,kind,action,reference):
+    db.add(models.ReportEvent(actor=user.id, outlet="ALL" if scope["mode"]=="all" else str(resolve_scope_outlet_id(scope)),
+                              kind=kind,action=action,reference=reference))
+    db.commit()
+
+
+@app.post("/reports/document")
+def share_document(payload: dict=Body(...), db: Session=Depends(get_db),user=Depends(get_current_user),
+                   scope=Depends(get_outlet_scope),shop=Depends(get_current_outlet)):
+    from app.billing_checks import verify_bill
+    try:
+        key=UUID(str(payload.get("id")))
+    except ValueError:
+        return {"error":"Save the entry before sharing."}
+    kind=str(payload.get("kind"))
+    model={"bill":models.RetailBill,"receipt":models.PaymentReceipt,"entry":models.Transaction}.get(kind)
+    if not model:
+        return {"error":"Unknown document."}
+    doc=db.query(model).filter_by(id=key,outlet_id=shop.id).first()
+    if not doc or not doc.party_id:
+        return {"error":"No saved customer document in this outlet."}
+    party=db.get(models.Party,doc.party_id)
+    if not party or not party.phone:
+        return {"error":"Check the customer's saved phone number."}
+    if kind in ("bill","receipt"):
+        name=doc.customer_name if kind=="bill" else doc.party_name
+        matched=get_party_by_name(db,name or "",scope)
+        if not matched or matched.id!=party.id:
+            return {"error":"Check the saved document and customer before sharing."}
+    if kind=="bill":
+        items,issues=verify_bill(db,doc)
+        if issues:
+            return {"error":"Bill does not match ledger."}
+        data=bill_snapshot(db,doc,serialize_retail_bill(doc,items))
+    elif kind=="receipt":
+        data=receipt_snapshot(db,doc)
+    else:
+        if doc.type not in ("SALE","PURCHASE") or doc.source_ref:
+            return {"error":"Choose a saved manual entry."}
+        rows=db.query(model).filter_by(party_id=party.id,outlet_id=shop.id).filter(
+            model.date<=doc.date).order_by(model.date,model.created_at,model.id).all()
+        previous=rows[:next(i for i,r in enumerate(rows) if r.id==key)]
+        before=build_ledger(db,previous,as_of=doc.date,balances_only=True)[0]
+        data=dict(date=str(doc.date),type=doc.type,item=doc.item_type,nag=doc.quantity or 0,
+                  kg=doc.weight,rate=doc.rate,total=doc.amount,number=doc.bill_number,
+                  category=doc.category,old_balance=before["balance"],balance_verified=True)
+    if not data["balance_verified"]:
+        return {"error":"Missing ledger reference. Review before sharing."}
+    result={"party":party.name,"phone":party.phone,"document":data}
+    import json
+    revision=hashlib.sha256(json.dumps(result,sort_keys=True,default=str).encode()).hexdigest()
+    confirmed=payload.get("revision")
+    if confirmed and revision!=confirmed:
+        return {"error":"Document or contact changed. Review it again."}
+    report_event(db,user,scope,kind,"Prepared for WhatsApp" if confirmed else "Prepared for review",str(key)[:10])
+    return dict(result,revision=revision)
+
+
+@app.get("/reports/history")
+def report_history(db: Session=Depends(get_db), user=Depends(require_owner), scope=Depends(get_outlet_scope)):
+    event = models.ReportEvent
+    outlet = "ALL" if scope["mode"]=="all" else str(resolve_scope_outlet_id(scope))
+    return {"events":[dict(time=str(r.created_at),kind=r.kind,action=r.action,reference=r.reference,
+                           actor=name) for r,name in db.query(event,models.User.username).join(
+        models.User,event.actor==models.User.id).filter(event.outlet==outlet).order_by(event.created_at.desc()).limit(50)]}
+
+
 @app.get("/reports/export")
-def export_report(
+def export_report(report_type: str, file_format: str="excel", party: str|None=None,
+                  start_date: str|None=None,end_date: str|None=None,date: str|None=None,
+                  db: Session=Depends(get_db),scope=Depends(get_outlet_scope),
+                  user=Depends(get_current_user), revision: str|None=None,
+                  handoff: str=""):
+    import json
+    from app.report_layout import indian
+    kind = report_type.lower().strip()
+    fmt = file_format.lower().strip()
+    if kind=="outstanding":
+        start_date=None
+        end_date=end_date or str(ledger_today())
+    if kind=="inventory":
+        date=date or str(ledger_today())
+    customer = kind in ("ledger","transactions") and bool(party and party.strip())
+    if customer and scope["mode"]=="all":
+        return {"error":"Select one outlet for a customer report."}
+    if user and user.role != ROLE_OWNER and not customer:
+        return {"error":"Internal reports require owner access."}
+    if handoff and (not revision or not customer or handoff not in ("native","whatsapp","clipboard")):
+        return {"error":"Only individual customer reports can be shared."}
+    if customer:
+        target=get_party_by_name(db,party,scope)
+        if not target or len(normalize_party_name(party))<2:
+            return {"error":"Party not found"}
+        from app.report_checks import customer_postings
+        if not customer_postings(db,target.id,resolve_scope_outlet_id(scope),parse_input_date(end_date) if end_date else None):
+            return {"error":"Retail entries do not reconcile. Review the bill and ledger before sharing."}
+    report = collect_report(kind,"json",party,start_date,end_date,date,db,scope)
+    if "error" in report:
+        return report
+    outlet = report_outlet(scope)
+    recipient = get_party_by_name(db,party,scope) if customer else None
+    if customer and (not recipient or target.id!=recipient.id):
+        return {"error":"Select one exact customer."}
+    period = (f"As of {end_date}" if kind=="outstanding" else str(date) if kind=="inventory" else
+              f"{start_date or 'Beginning'} to {end_date or (str(ledger_today()) if kind=='ledger' else 'Latest')}")
+    label = recipient.name if recipient else "Internal"
+    meta = [f"{outlet}   /   {label}   /   {period}   /   INR", *report["meta_rows"]]
+    if kind=="ledger":
+        totals = {key:sum(Decimal(str(row.get("Amount",abs(row.get("Debit",0)-row.get("Credit",0)))))
+                          for row in report["rows"] if row["Type"]==key)
+                  for key in ("SALE","PURCHASE","PAYMENT RECEIVED","PAYMENT PAID")}
+        meta.append("   /   ".join(f"{key.title()} Rs {indian(value)}" for key,value in totals.items()))
+    phone = recipient.phone or "" if recipient else ""
+    digest = hashlib.sha256(json.dumps([report,meta,phone,str(recipient.id) if recipient else ""],
+                                      sort_keys=True,default=str).encode()).hexdigest()
+    if revision and revision!=digest:
+        return {"error":"Report changed. Review the new preview before continuing."}
+    name = safe_filename(f"KNP_{kind}_{label[:35]}_{period}_{outlet[:18]}_{digest[:8]}")
+    meta.append("Generated "+datetime.now(BUSINESS_TIMEZONE).strftime("%d %b %Y %H:%M IST")+"   /   "+digest[:10])
+    result=report_response(report["rows"],report["columns"],name,fmt,report["title"],meta)
+    if fmt=="json":
+        result.update(revision=digest,recipient=recipient.name if recipient else "",phone=phone)
+    if user and not (isinstance(result,dict) and "error" in result):
+        report_event(db,user,scope,kind,("Prepared for "+handoff if handoff else "Generated "+fmt),digest[:10])
+    if isinstance(result,Response):
+        result.headers["Cache-Control"]="private, no-store"
+    return result
+
+
+def collect_report(
     report_type: str,
     file_format: str = "excel",
     party: str | None = None,
@@ -4275,15 +4370,7 @@ def export_report(
             return {"error": "Party name is required for ledger report"}
 
         normalized = normalize_party_name(party)
-        alias = db.query(models.PartyAlias).filter(
-            models.PartyAlias.normalized_alias == normalized
-        ).first()
-
-        if not alias:
-            alias = db.query(models.PartyAlias).filter(
-                models.PartyAlias.normalized_alias.contains(normalized)
-            ).first()
-
+        alias = match_scoped_alias(db, scope, normalized)
         if not alias:
             return {"error": "Party not found"}
 
@@ -4297,6 +4384,9 @@ def export_report(
         )
 
         opening_balances, balances, txns, ledger, mode = build_party_ledger_window(db, query, start=start, end=end, party_id=alias.party_id, scope=scope)
+        from app.report_checks import reconciles
+        if not reconciles(opening_balances,balances,ledger,mode==ACCOUNT_LEDGER):
+            return {"error":"Ledger reconciliation failed. Review postings before sharing."}
         if mode == ACCOUNT_LEDGER:
             rows = [{
                 "Date": format_export_date(row["date"]),
@@ -4335,11 +4425,11 @@ def export_report(
                 "Balance": float(balances["balance"]),
             })
             columns = ["Date", "Type", "Bill No", "Category", "Item", "NAG", "KGS", "Rate", "Mode", "Amount", "Balance"]
-        period_label = "All Dates"
+        period_label = "Through "+format_export_date(ledger_today())
         if start and end:
             period_label = f"{format_export_date(start)} to {format_export_date(end)}"
         elif start:
-            period_label = f"From {format_export_date(start)}"
+            period_label = f"{format_export_date(start)} to {format_export_date(ledger_today())}"
         elif end:
             period_label = f"Up to {format_export_date(end)}"
         filename = safe_filename(f"ledger_{party}")
@@ -4359,7 +4449,7 @@ def export_report(
             f"Ledger method: {'Receivable / Payable' if mode == ACCOUNT_LEDGER else 'Restored historical balance'}",
             *balance_meta,
         ]
-        return report_response(rows, columns, filename, file_format, f"Ledger Report - {party}", meta_rows=meta_rows)
+        return report_response(rows, columns, filename, file_format, f"Ledger Report - {party_row.name}", meta_rows=meta_rows)
 
     if report_type == "summary":
         events = financial_events(db, scope, start, end)
@@ -4481,22 +4571,20 @@ def export_report(
             query = query.filter(models.Transaction.date >= start)
         if end:
             query = query.filter(models.Transaction.date <= end)
-        if party and len(party.strip()) >= 2:
-            normalized = normalize_party_name(party)
-            aliases = db.query(models.PartyAlias).filter(
-                models.PartyAlias.normalized_alias.contains(normalized)
-            ).all()
-            party_ids = [alias.party_id for alias in aliases]
-            query = query.filter(models.Transaction.party_id.in_(party_ids))
+        if party is not None:
+            customer = get_party_by_name(db,party,scope) if len(party.strip())>=2 else None
+            if not customer:
+                return {"error":"Select an exact customer in this outlet."}
+            query=query.filter(models.Transaction.party_id==customer.id)
 
         rows = []
-        for txn, party_row in query.order_by(models.Transaction.date.asc()).all():
+        for txn, party_row in query.order_by(models.Transaction.date,models.Transaction.created_at,models.Transaction.id).all():
             if is_cutover_opening(txn):
                 continue
             rows.append({
                 "Date": str(txn.date),
                 "Party": party_row.name if party_row else (txn.category.title() if txn.category else "Walk-in Customer"),
-                "Party Type": party_row.type if party_row else ("RETAIL" if txn.type == "SALE" else ""),
+                "Bill No":txn.bill_number or "", "NAG":optional_float(txn.quantity),
                 "Type": txn.type or "",
                 "Category": txn.category or "",
                 "Item": txn.item_type or "",
@@ -4506,7 +4594,7 @@ def export_report(
                 "Mode": txn.payment_mode or ""
             })
 
-        columns = ["Date", "Party", "Party Type", "Type", "Category", "Item", "Kg", "Rate", "Amount", "Mode"]
+        columns = ["Date", "Party", "Bill No", "Type", "Category", "Item", "NAG", "Kg", "Rate", "Amount", "Mode"]
         return report_response(rows, columns, "transactions", file_format, "Transaction Report")
 
     return {"error": "Unknown report type"}
@@ -5199,8 +5287,7 @@ def get_payment_receipt(receipt_id: UUID, db: Session = Depends(get_db), current
     ).first()
     if not receipt:
         return {"error": "Payment receipt not found"}
-    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
-    return serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))
+    return receipt_snapshot(db,receipt)
 
 
 def document_request_id(payload, db):
@@ -5287,8 +5374,7 @@ def create_payment_receipt(payload: dict = Body(...), db: Session = Depends(get_
         return {"error": "Saving payment receipt failed", "details": str(e)}
 
     db.refresh(receipt)
-    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
-    return {"receipt": serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))}
+    return {"receipt": receipt_snapshot(db,receipt)}
 
 
 @app.put("/payment-receipts/{receipt_id}")
@@ -5378,8 +5464,7 @@ def update_payment_receipt(receipt_id: UUID, payload: dict = Body(...), db: Sess
         return {"error": "Updating payment receipt failed", "details": str(e)}
 
     db.refresh(receipt)
-    balances = current_party_balances(db, receipt.party_id, {"mode": "single", "selected": current_outlet})
-    return {"receipt": serialize_payment_receipt(receipt, payment_direction_balance(balances, receipt.direction))}
+    return {"receipt": receipt_snapshot(db,receipt)}
 
 
 @app.get("/retail-reconciliation")
@@ -5400,7 +5485,7 @@ def commit_verified_retail_bill(db, bill, action):
             db.rollback()
             return {"error": "Bill not saved. " + "; ".join(issues)}
         data = serialize_retail_bill(bill, items)
-        data["party_balance"] = retail_party_balance_after(db, bill.party_id, bill.outlet_id)
+        bill_snapshot(db,bill,data)
         db.commit()
     except Exception:
         db.rollback()
@@ -5422,7 +5507,7 @@ def get_retail_bill(bill_id: UUID, db: Session = Depends(get_db), current_outlet
     ).order_by(models.RetailBillItem.line_order.asc()).all()
 
     data = serialize_retail_bill(bill, items)
-    data["party_balance"] = retail_party_balance_after(db, bill.party_id, current_outlet.id)
+    bill_snapshot(db,bill,data)
     return data
 
 
@@ -5573,7 +5658,7 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
             return {"error": "Existing bill differs or failed reconciliation. Review bill history before retrying.",
                     "conflict": True}
         data = serialize_retail_bill(existing, items)
-        data["party_balance"] = retail_party_balance_after(db, existing.party_id, existing.outlet_id)
+        bill_snapshot(db,existing,data)
         return {"status": "success", "verified": True, "bill": data}
 
     bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
@@ -6591,6 +6676,8 @@ def export_daily_sheet(
     user: models.User = Depends(get_current_user),
     scope=Depends(get_outlet_scope)
 ):
+    if user and user.role!=ROLE_OWNER:
+        return {"error":"Internal sheet exports require owner access."}
     sheet_payload = daily_sheet(date=date, sheet_type=sheet_type, db=db, user=user, scope=scope)
     if isinstance(sheet_payload, dict) and sheet_payload.get("error"):
         return sheet_payload
@@ -6599,7 +6686,11 @@ def export_daily_sheet(
     if not target_date:
         return {"error": "Invalid date format"}
 
-    return build_daily_sheet_export_report(sheet_payload, sheet_type.strip().lower(), target_date)
+    sheet_payload["outlet_label"]=report_outlet(scope)
+    result=build_daily_sheet_export_report(sheet_payload, sheet_type.strip().lower(), target_date)
+    if user:
+        report_event(db,user,scope,"daily-"+sheet_type,"Generated Excel",str(target_date))
+    return result
 
 
 @app.get("/inventory/by-item")

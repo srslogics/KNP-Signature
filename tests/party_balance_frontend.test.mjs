@@ -22,19 +22,32 @@ test('billing and both payment directions use the primary balance, including zer
 });
 
 for (const type of ['Dealer', 'Vendor']) {
-  test(`${type} WhatsApp uses the primary party balance`, async () => {
-    const values = {'.dealerParty':'Example', '.vendorParty':'Example'};
-    const row = {querySelector:selector=>({value:values[selector] || '1'})};
-    let captured;
-    const app = context({document:{getElementById:()=>({value:'2026-09-03'})}});
-    vm.runInContext(source('upload'), app);
-    app.fetchUploadPartyDetails = async () => ({phone:'919999999999',balance:1250,receivable:-200,payable:1400});
-    app.openUploadWhatsApp = (phone, message) => {captured={phone,message};};
-    app.showToast = () => {};
-    await app[`send${type}EntryOnWhatsApp`]({closest:()=>row});
-    assert.match(captured.message, /Balance: Rs 1,250\.00/);
-    assert.doesNotMatch(captured.message, /1,400\.00|-200\.00/);
-    assert.equal(captured.phone, '919999999999');
+  test(`${type} WhatsApp uses verified saved amounts and rejects changed drafts`, async () => {
+    const field={value:'Example'};
+    const row={isConnected:true,querySelectorAll:()=>[field]};
+    let captured,requests=0;
+    const app=context({row,document:{getElementById:()=>({value:'2026-09-03'})},
+      window:{open:()=>null},getSelectedOutletId:()=>'north',getAuthToken:()=>'demo',
+      showToast:()=>{},confirm:()=>true,apiCall:async(url,method,body)=>{
+        requests++;
+        assert.equal(url,'/reports/document');
+        assert.equal(JSON.parse(body).id,'saved');
+        return {revision:'test',phone:'919999999999',party:'Example',document:{type,date:'2026-09-03',old_balance:1250,
+          item:'BB',kg:2,rate:160,nag:1,total:320}};
+      }});
+    vm.runInContext(source('upload'),app);
+    vm.runInContext(source('retail'),app);
+    app.openRetailWhatsAppConversation=(phone,message)=>{captured={phone,message};return true;};
+    const send=()=>app[`send${type}EntryOnWhatsApp`]({closest:()=>row});
+    await send();
+    assert.equal(requests,0);
+    vm.runInContext("savedEntryRows.set(row,{signature:entrySignature(row),id:'saved'})",app);
+    await send();
+    assert.match(captured.message,/Previous balance Rs 1,?250\.00/);
+    assert.equal(captured.phone,'919999999999');
+    field.value='Changed';
+    await send();
+    assert.equal(requests,2);
   });
 }
 

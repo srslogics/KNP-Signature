@@ -8,3 +8,6 @@ pandas
 openpyxl
 python-multipart
 xlrd
+fpdf2==2.9.0
+uharfbuzz==0.57.0
+pypdfium2==5.16.1

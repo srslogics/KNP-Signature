@@ -169,8 +169,10 @@ def test_export_balances_match_filtered_ledger(db, endpoints, account, file_form
         assert next(row for row in values if 'Closing Balance' in row)[-1] == 1200
     else:
         assert result.body.startswith(b'%PDF-')
-        assert b'Opening Balance: 1,000.00' in result.body
-        assert b'Closing Balance: 1,200.00' in result.body
+        from pypdf import PdfReader
+        visible=PdfReader(BytesIO(result.body)).pages[0].extract_text()
+        assert 'Opening Balance: 1,000.00' in visible
+        assert 'Closing Balance: 1,200.00' in visible
 
 
 def test_all_party_outstanding_uses_same_balance_and_keeps_prior_history(db, endpoints, account):
