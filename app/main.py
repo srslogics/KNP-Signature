@@ -2351,14 +2351,16 @@ def get_or_create_party(
     party_type: str,
     seen_aliases: dict,
     phone: str | None = None,
-    address: str | None = None
+    address: str | None = None,
+    *, preserve_profile: bool = False
 ):
     normalized = normalize_party_name(party_name)
 
     if normalized in seen_aliases:
         party_id = seen_aliases[normalized]
         party = db.query(models.Party).filter_by(id=party_id).first()
-        update_party_details(party, party_type, phone, address)
+        if not preserve_profile:
+            update_party_details(party, party_type, phone, address)
         return party_id
 
     party = db.query(models.Party).join(
@@ -2372,7 +2374,8 @@ def get_or_create_party(
         ).first():
             raise HTTPException(status_code=403, detail="Ask the owner to verify this party")
         party_id = party.id
-        update_party_details(party, party_type, phone, address)
+        if not preserve_profile:
+            update_party_details(party, party_type, phone, address)
     else:
         party = models.Party(
             name=party_name,
@@ -4240,7 +4243,12 @@ def share_document(payload: dict=Body(...), db: Session=Depends(get_db),user=Dep
     if not doc or not doc.party_id:
         return {"error":"No saved customer document in this outlet."}
     party=db.get(models.Party,doc.party_id)
-    if not party or not party.phone:
+    if not party:
+        return {"error":"Customer not found."}
+    # The saved document is authoritative. Never accept a recipient from the share request.
+    recipient = doc.customer_phone if kind == "bill" else None
+    recipient = (recipient or party.phone or "").strip()
+    if not recipient:
         return {"error":"Check the customer's saved phone number."}
     if kind in ("bill","receipt"):
         name=doc.customer_name if kind=="bill" else doc.party_name
@@ -4267,7 +4275,7 @@ def share_document(payload: dict=Body(...), db: Session=Depends(get_db),user=Dep
                   category=doc.category,old_balance=before["balance"],active_balance=after["balance"],balance_verified=True)
     if not data["balance_verified"]:
         return {"error":"Missing ledger reference. Review before sharing."}
-    result={"party":party.name,"phone":party.phone,"document":data}
+    result={"party":party.name,"phone":recipient,"document":data}
     import json
     revision=hashlib.sha256(json.dumps(result,sort_keys=True,default=str).encode()).hexdigest()
     confirmed=payload.get("revision")
@@ -5668,7 +5676,7 @@ def create_retail_bill(payload: dict = Body(...), db: Session = Depends(get_db),
     bill_number = reserve_shared_document_number(target_date, db, current_outlet.id)
     party_id = None
     if customer_name:
-        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address)
+        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address, preserve_profile=True)
 
     transaction_party_id = party_id if party_id else None
 
@@ -5807,7 +5815,7 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
 
     party_id = None
     if customer_name:
-        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address)
+        party_id = get_or_create_party(db, customer_name, "VENDOR", {}, phone=customer_phone, address=customer_address, preserve_profile=True)
 
     normalized_items = []
     total_quantity = Decimal("0")
@@ -5886,6 +5894,24 @@ def update_retail_bill(bill_id: UUID, payload: dict = Body(...), db: Session = D
     outstanding_amount = total_amount - paid_amount
 
     transaction_party_id = party_id if party_id else None
+
+    # A contact-only correction must retain posting IDs and historical ledger order.
+    if (bill.date, bill.bill_number, bill.party_id, bill.customer_name or "", bill.payment_mode,
+            bill.paid_amount, bill.ice_amount, bill.total_amount) == (
+            target_date, bill_number, party_id, customer_name, payment_mode,
+            paid_amount, ice_amount, total_amount):
+        stored = db.query(models.RetailBillItem).filter_by(bill_id=bill.id).order_by(
+            models.RetailBillItem.line_order).all()
+        if len(stored) == len(normalized_items) and all(
+            all(getattr(item, key) == value for key, value in row.items() if key != "source_item_type")
+            and (item.source_item_type or "") == (row["source_item_type"] or "")
+            for item, row in zip(stored, normalized_items)
+        ):
+            bill.customer_phone = customer_phone or None
+            bill.customer_address = customer_address or None
+            bill.cashier_name = cashier_name
+            bill.notes = notes or None
+            return commit_verified_retail_bill(db, bill, "updated")
 
     previous_date = bill.date
 

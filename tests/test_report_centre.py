@@ -136,3 +136,44 @@ def test_active_balance_across_bill_payment_and_reprint(db, endpoints):
         shared = endpoints["share_document"](dict(kind="receipt",id=str(r.id)),db,
                     m.User(id=uuid4(),role="OWNER"),scope(shop),shop)
         assert shared["document"] == saved
+
+
+def test_bill_number_override_keeps_profile_and_ledger(db, endpoints):
+    shop = outlet(db)
+    p = client(db, shop, "Buyer", 320)
+    owner = m.User(id=uuid4(), role="OWNER")
+    p.phone = "9000000001"
+    db.commit()
+    endpoints["document_request_id"] = lambda payload, db: payload["request_id"]
+    endpoints["reserve_shared_document_number"] = lambda *args: "52"
+    payload = dict(request_id=uuid4(), date="2026-12-31", customer_name=p.name,
+                   customer_phone="9000000002", payment_mode="Credit", paid_amount=0,
+                   items=[dict(item_name="BB", quantity=1, weight=2, rate=250)])
+    create = endpoints["create_retail_bill"]
+    bill = create(payload, db, shop)["bill"]
+    assert create(payload, db, shop)["verified"]
+    assert create(dict(payload,customer_phone="9000000003"),db,shop)["conflict"]
+    assert p.phone == "9000000001" and p.address is None
+    def share(**kw):
+        return endpoints["share_document"](dict(kind="bill",id=bill["id"],phone="9000000009",**kw),
+                                            db,owner,scope(shop),shop)
+    before = share()
+    assert before["phone"] == "9000000002"
+    assert before["document"]["party_balance"] == 820
+    ids = {r.id for r in db.query(m.Transaction)}
+    def edit(phone):
+        result = endpoints["update_retail_bill"](payload["request_id"],
+            dict(payload,bill_number="52",customer_phone=phone,customer_address="Local"),db,owner,shop)
+        assert result["verified"]
+        assert {r.id for r in db.query(m.Transaction)} == ids
+    edit("9000000003")
+    assert "error" in share(revision=before["revision"])
+    assert share()["phone"] == "9000000003" and p.phone == "9000000001"
+    assert p.address is None
+    edit("")
+    assert share()["phone"] == p.phone
+    p.phone = None
+    db.commit()
+    assert "error" in share()
+    edit("9000000004")
+    assert share()["phone"] == "9000000004" and p.phone is None

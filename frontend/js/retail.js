@@ -316,6 +316,10 @@ async function initRetailPage() {
     settlementType.addEventListener("change", () => handleRetailSettlementTypeChange());
   }
 
+  const billingPhone = retailField("regular", "customerPhone");
+  billingPhone?.addEventListener("input", () => {
+    billingPhone.dataset.billCustomer = normalizeRetailPartyLookup(retailField("regular", "customerName").value);
+  });
   const customerNameInput = retailField("regular", "customerName");
   if (customerNameInput) {
     customerNameInput.addEventListener("input", () => resetLinkedRetailPartyFieldsIfNameChanged("regular"));
@@ -762,7 +766,10 @@ function clearLinkedPartyState(nameInput, phoneInput, addressInput) {
     delete nameInput.dataset.linkedPartyPhone;
     delete nameInput.dataset.linkedPartyAddress;
   }
-  if (phoneInput) delete phoneInput.dataset.linkedFromParty;
+  if (phoneInput) {
+    delete phoneInput.dataset.linkedFromParty;
+    delete phoneInput.dataset.billCustomer;
+  }
   if (addressInput) delete addressInput.dataset.linkedFromParty;
 }
 
@@ -774,6 +781,10 @@ function resetLinkedRetailPartyFieldsIfNameChanged(mode = retailBillingMode) {
 
   const linkedName = input.dataset.linkedPartyName || "";
   const currentName = normalizeRetailPartyLookup(input.value);
+  if (phoneInput?.dataset.billCustomer && phoneInput.dataset.billCustomer !== currentName) {
+    delete phoneInput.dataset.billCustomer;
+    phoneInput.value = "";
+  }
   if (!linkedName || linkedName === currentName) return;
 
   if (phoneInput) phoneInput.value = "";
@@ -801,13 +812,19 @@ function resetLinkedPaymentReceiptFieldsIfNameChanged() {
   schedulePaymentReceiptPreviewRender();
 }
 
+function fillBillingPhone(input, party) {
+  if (!input || input.dataset.billCustomer === normalizeRetailPartyLookup(party.name)) return;
+  delete input.dataset.billCustomer;
+  input.value = party.phone || "";
+}
+
 function applyRetailPartyToFields(party, mode = retailBillingMode) {
   if (!party) return;
   const input = retailField(mode, "customerName");
   const phoneInput = retailField(mode, "customerPhone");
   const addressInput = retailField(mode, "customerAddress");
   if (input) input.value = party.name || input.value;
-  if (phoneInput) phoneInput.value = party.phone || "";
+  fillBillingPhone(phoneInput, party);
   if (addressInput) addressInput.value = party.address || "";
   storeLinkedPartyState(input, phoneInput, addressInput, party);
   setRetailPartyBalance(mode, getPartyDisplayBalance(party));
@@ -1560,6 +1577,7 @@ function populateRetailFormFromBill(bill) {
   retailField(formMode, "paymentMode").value = bill.payment_mode || "Cash";
   retailField(formMode, "customerName").value = bill.customer_name || "";
   retailField(formMode, "customerPhone").value = bill.customer_phone || "";
+  retailField(formMode, "customerPhone").dataset.billCustomer = normalizeRetailPartyLookup(bill.customer_name);
   retailField(formMode, "customerAddress").value = bill.customer_address || "";
   retailField(formMode, "iceAmount").value = bill.ice_amount ?? "";
   retailField(formMode, "paidAmount").value = bill.paid_amount ?? "";
@@ -2385,7 +2403,7 @@ async function shareSavedDocument(kind,id,unchanged){
     if(kind==="entry" && !confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message))return;
     if(!valid())return;
     const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"},{backgroundShare:true});
-    if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
+    if(checked.error||!data.revision||checked.revision!==data.revision||normalizeRetailWhatsAppPhoneNumber(checked.phone)!==phone)return showToast("Document changed. Review again.");
     if(!valid())return;
     return openRetailWhatsAppConversation(phone,message,valid);
   }catch{showToast("Unable to verify saved document.");}
@@ -2718,9 +2736,10 @@ async function hydrateRetailCustomerProfile(name, mode = retailBillingMode) {
       input.value.trim() !== query || outlet !== getSelectedOutletId()) return;
   const phoneInput = retailField(mode, "customerPhone");
   const addressInput = retailField(mode, "customerAddress");
-  if (phoneInput) phoneInput.value = party.phone || "";
+  // A typed alias can resolve to a different canonical profile name.
+  fillBillingPhone(phoneInput, {...party, name:query});
   if (addressInput) addressInput.value = party.address || "";
-  storeLinkedPartyState(input, phoneInput, addressInput, party);
+  storeLinkedPartyState(input, phoneInput, addressInput, {...party, name:query});
   const sameBill = currentRetailBill?.id && normalizeRetailPartyLookup(currentRetailBill.customer_name) === normalizeRetailPartyLookup(party.name);
   setRetailPartyBalance(mode, sameBill ? currentRetailBill.old_balance ?? getPartyDisplayBalance(party) : getPartyDisplayBalance(party));
   scheduleRetailPreviewRender();
@@ -3116,6 +3135,7 @@ function matchesRetailBill(bill, draft, expectedId) {
       (!draft.request_id && bill.bill_number !== draft.bill_number) ||
       bill.outlet_id !== draft.outlet_id || bill.date !== draft.date ||
       (bill.customer_name || "") !== (draft.customer_name || "") ||
+      (bill.customer_phone || "").trim() !== (draft.customer_phone || "").trim() ||
       bill.payment_mode !== draft.payment_mode ||
       !["total_amount","paid_amount","outstanding_amount","ice_amount"].every(k => same(bill[k],draft[k])) ||
       !Array.isArray(bill.items) || !draft.items?.length || bill.items.length !== draft.items.length) return false;

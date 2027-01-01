@@ -25,10 +25,19 @@ with sync_playwright() as driver:
         page.select_option('#outletSwitcher',label='TEST • North')
         name='Test Share '+uuid4().hex[:8]
         page.evaluate("loadPage('retail')")
+        # Seed an existing customer, then bill a different number.
+        seed=page.evaluate("""name => apiCall('/retail-bills','POST',JSON.stringify({
+            date:document.querySelector('#retailDate').value,customer_name:name,
+            customer_phone:'9000000001',payment_mode:'Credit',paid_amount:0,
+            items:[{item_name:'BB',nag:1,weight:1,rate:100}]
+        }),{'Content-Type':'application/json'})""",name)
+        assert seed['verified']
         page.fill('#retailCustomerName',name)
         page.fill('#retailCustomerPhone','9000000000')
         for field,value in [('ItemName','BB'),('Qty','15'),('Weight','19.4'),('Rate','157.15')]:
             page.fill('#retailRegularRows .retail'+field,value)
+        page.evaluate("name => hydrateRetailCustomerProfile(name)",name)
+        assert page.input_value('#retailCustomerPhone')=='9000000000'
         reviews=[]
         writes=[]
         page.evaluate("""() => {
@@ -66,17 +75,22 @@ with sync_playwright() as driver:
         popup=tab.value
         popup.wait_for_url(root+'sharing-disabled/**',timeout=6000,wait_until="commit")
         message=parse_qs(urlparse(popup.url).query)['text'][0]
-        assert 'Active Balance: Rs 3048.71' in message and name in message
+        assert urlparse(popup.url).path=='/sharing-disabled/919000000000'
+        assert 'Active Balance: Rs 3148.71' in message and name in message
         popup.close()
         assert not reviews and not errors,(reviews,errors)
         assert page.evaluate("window.shareLoaders")==0
         targets=page.evaluate("window.targets")
         assert len(targets)==1 and targets[0].startswith('/sharing-disabled/'),targets
         report=page.evaluate("""name => apiCall('/reports/export?report_type=ledger&file_format=json&party='+encodeURIComponent(name))""",name)
-        assert len(report['rows'])==2 and report['rows'][-1]['Active Balance']==3048.71
+        assert len(report['rows'])==3 and report['rows'][-1]['Active Balance']==3148.71
+        profile=page.evaluate("name => fetchRetailPartyProfile(name)",name)
+        assert profile['phone']=='9000000001'
+        page.fill('#retailCustomerPhone','9000000002')
         page.evaluate("window.blockPopup=true")
         page.click('#retailWhatsApp')
         page.wait_for_url(root+'sharing-disabled/**',timeout=6000)
+        assert urlparse(page.url).path=='/sharing-disabled/919000000002'
         assert parse_qs(urlparse(page.url).query)['text'][0]==message
         assert len(writes)==(2 if width==390 else 1) and not reviews and not errors,(len(writes),errors)
         assert len({w["request_id"] for w in writes})==1

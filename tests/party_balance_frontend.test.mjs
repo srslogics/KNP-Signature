@@ -490,7 +490,7 @@ test('direct sharing keeps the verified bill, edits update it in place',async()=
 });
 
 test('never opens WhatsApp on a mismatch, failed verification, missing number or changed outlet',async()=>{
-  for(const change of ['balance','id','revision','phone','outlet','unverified','rejected']){
+  for(const change of ['balance','id','revision','phone','phoneMismatch','changedPhone','outlet','unverified','rejected']){
     const {app,sent}=whatsapp((path,payload,result)=>{
       if(path==='/retail-bills'){
         if(change==='unverified')return {...result,verified:false};
@@ -499,6 +499,8 @@ test('never opens WhatsApp on a mismatch, failed verification, missing number or
       }
       if(change==='balance')return {...result,document:{...result.document,party_balance:null}};
       if(change==='id')return {...result,document:{...result.document,id:'another'}};
+      if(change==='phoneMismatch')return {...result,document:{...result.document,customer_phone:'9000000002'}};
+      if(change==='changedPhone' && payload.revision)return {...result,phone:'9000000003'};
       if(change==='phone')return {...result,phone:''};
       if(change==='revision'&&payload.revision)return {...result,revision:'changed'};
       if(change==='outlet')app.getSelectedOutletId=()=>'two';
@@ -520,4 +522,19 @@ test('verified receipt goes directly to WhatsApp without a review or duplicate c
   assert.equal(reviews.length,0);
   assert.equal(sent.length,1);
   assert.match(decodeURIComponent(sent[0]),/Active Balance: Rs 41110.39/);
+});
+
+test('late alias lookup keeps the bill phone and changing customers clears it', async()=>{
+  const name={value:'Alias',dataset:{}},phone={value:'9000000002',dataset:{billCustomer:'alias'}};
+  const fields={retailCustomerName:name,retailCustomerPhone:phone};
+  const app=context({getSelectedOutletId:()=>'one',document:{getElementById:id=>fields[id]},
+    optionalApiCall:async()=>({party:{name:'Canonical',phone:'9000000001',balance_after:125}})});
+  vm.runInContext(source('retail'),app);
+  app.scheduleRetailPreviewRender=()=>{};
+  await app.hydrateRetailCustomerProfile('Alias');
+  assert.equal(phone.value,'9000000002');
+  assert.equal(app.getRetailPartyBalance('regular'),125);
+  name.value='Different customer';
+  app.resetLinkedRetailPartyFieldsIfNameChanged();
+  assert.equal(phone.value,'');
 });
