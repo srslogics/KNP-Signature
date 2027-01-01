@@ -426,3 +426,86 @@ test('active balance agrees across preview, WhatsApp and thermal payload', () =>
     assert.equal(app.formatBillMoney(shown),expected.toFixed(2));
   }
 });
+
+function whatsapp(api) {
+  const calls=[], sent=[], reviews=[];
+  const doc={...success.bill,balance_verified:true,old_balance:1700,party_balance:2220};
+  const app=billing(async (path,method,body)=>{
+    const payload=JSON.parse(body);
+    calls.push({path,method,payload});
+    const result=path==='/reports/document'
+      ? {document:doc,phone:'9000000000',party:'Buyer',revision:'verified'}
+      : {...success,bill:doc};
+    return api ? api(path,payload,result) : result;
+  });
+  app.document.querySelector=()=>null;
+  app.window={open:()=>({close(){this.closed=true;},location:{replace:url=>sent.push(url)}})};
+  app.getAuthToken=()=>'test';
+  app.formatDisplayDate=x=>x;
+  app.confirm=text=>{reviews.push(text);return true;};
+  app.populateRetailFormFromBill=b=>{app.restored=b;vm.runInContext('currentRetailBill=restored;retailDraftDirty=false',app);};
+  return {app,calls,sent,reviews};
+}
+
+test('WhatsApp saves once on double click, verifies twice, then reuses the saved bill',async()=>{
+  const {app,calls,sent,reviews}=whatsapp();
+  await Promise.all([app.sendCurrentRetailBill(), app.sendCurrentRetailBill(), app.saveRetailBill()]);
+  assert.deepEqual(calls.map(c=>c.path),['/retail-bills','/reports/document','/reports/document']);
+  assert.equal(calls[2].payload.revision,'verified');
+  assert.equal(sent.length,1);
+  assert.match(decodeURIComponent(sent[0]),/Active Balance: Rs 2220.00/);
+  assert.match(reviews[0],/Old Balance: Rs 1700.00/);
+  await app.sendCurrentRetailBill();
+  assert.equal(sent.length,2);
+  assert.equal(calls.filter(c=>c.path==='/retail-bills').length,1);
+});
+
+test('a dropped save response retries only the same pending bill ID',async()=>{
+  let lost=true;
+  const {app,calls,sent}=whatsapp((path,payload,result)=>{
+    if(lost){lost=false;throw Error('response dropped');}
+    return result;
+  });
+  await app.sendCurrentRetailBill();
+  assert.equal(sent.length,0);
+  assert.equal(app.getPendingRetailBills().length,1);
+  app.queueRetailBillForSync({...draft,request_id:'other'});
+  await app.sendCurrentRetailBill();
+  assert.deepEqual(calls.slice(0,2).map(c=>c.payload.request_id),['key','key']);
+  assert.equal(sent.length,1);
+  assert.deepEqual(Array.from(app.getPendingRetailBills(),b=>b.request_id),['other']);
+});
+
+test('cancelled sharing keeps the verified bill, edits update it in place',async()=>{
+  const {app,calls,sent}=whatsapp();
+  app.confirm=()=>false;
+  await app.sendCurrentRetailBill();
+  assert.equal(sent.length,0);
+  vm.runInContext('retailDraftDirty=true',app);
+  app.buildRetailBillFromForm=()=>({...draft,bill_number:'21'});
+  app.confirm=()=>true;
+  await app.sendCurrentRetailBill();
+  assert.deepEqual(calls.filter(c=>c.path.startsWith('/retail')).map(c=>[c.path,c.method]),
+    [['/retail-bills','POST'],['/retail-bills/key','PUT']]);
+  assert.equal(sent.length,1);
+});
+
+test('never opens WhatsApp on a mismatch, failed verification, missing number or changed outlet',async()=>{
+  for(const change of ['balance','id','revision','phone','outlet','unverified','rejected']){
+    const {app,sent}=whatsapp((path,payload,result)=>{
+      if(path==='/retail-bills'){
+        if(change==='unverified')return {...result,verified:false};
+        if(change==='rejected')return {error:'posting failed'};
+        return result;
+      }
+      if(change==='balance')return {...result,document:{...result.document,party_balance:null}};
+      if(change==='id')return {...result,document:{...result.document,id:'another'}};
+      if(change==='phone')return {...result,phone:''};
+      if(change==='revision'&&payload.revision)return {...result,revision:'changed'};
+      if(change==='outlet')app.getSelectedOutletId=()=>'two';
+      return result;
+    });
+    await app.sendCurrentRetailBill();
+    assert.equal(sent.length,0,change);
+  }
+});

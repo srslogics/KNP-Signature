@@ -67,9 +67,10 @@ async function printThroughLocalBridge(path, payload) {
 }
 
 let thermalPrintBusy = false;
+let sharingRetailBill = false;
 
 async function printDocument(kind) {
-  if (thermalPrintBusy) return;
+  if (thermalPrintBusy || sharingRetailBill) return;
   thermalPrintBusy = true;
   const retail = kind === "retail";
   const fieldId = retail ? "retailDate" : "paymentReceiptDate";
@@ -1640,7 +1641,13 @@ function draftRequest(previous, draft) {
 }
 
 async function saveRetailBill(options = {}) {
-  if (savingBill) return null;
+  if (savingBill || sharingRetailBill) return null;
+  if (currentRetailBill?.id && !currentRetailBill.local_only && !retailDraftDirty &&
+      currentRetailBill.outlet_id === getSelectedOutletId() && isCurrentRetailBillForActiveMode()) {
+    const saved = currentRetailBill;
+    if (options.autoStartNext) startNextRetailBill();
+    return saved;
+  }
   savingBill = true;
   try {
     return await submitRetailBill(options);
@@ -1650,7 +1657,7 @@ async function saveRetailBill(options = {}) {
 }
 
 async function submitRetailBill(options) {
-  const { autoStartNext = false } = options;
+  const { autoStartNext = false, stillActive = () => true } = options;
   const form = retailField(retailBillingMode, "date");
   const draft = buildRetailBillFromForm(retailBillingMode);
 
@@ -1713,7 +1720,7 @@ async function submitRetailBill(options) {
   } catch (error) {
     console.warn("Bill confirmation unavailable", error);
   }
-  const activeForm = form === retailField(retailBillingMode, "date") && outlet === getSelectedOutletId();
+  const activeForm = stillActive() && form === retailField(retailBillingMode, "date") && outlet === getSelectedOutletId();
   if (!confirmedRetailBill(data, draft, id)) {
     if (isEditing) {
       showToast(data?.error || "Edit unconfirmed. Check bill history before retrying.");
@@ -1744,6 +1751,8 @@ async function submitRetailBill(options) {
   try {
     if (activeForm) {
       currentRetailBill = data.bill;
+      const number = retailField(retailBillingMode, "billNumber");
+      if (number) number.value = data.bill.bill_number;
       setRetailPartyBalance(retailBillingMode, data.bill.old_balance ?? getRetailPartyBalance(retailBillingMode));
     }
     if (pending) removePendingCopy(pending);
@@ -2301,37 +2310,113 @@ function openRetailWhatsAppConversation(phone, message, pendingWindow = null) {
   return true;
 }
 
-async function shareSavedDocument(kind,id,unchanged){
+async function shareSavedDocument(kind,id,unchanged,popup=undefined){
   if(!id)return showToast("Save the document before sharing.");
   const outlet=getSelectedOutletId(),token=getAuthToken();
-  const popup=window.open("about:blank","_blank");
+  if(popup===undefined)popup=window.open("about:blank","_blank");
   let opened=false;
   try{
     const data=await apiCall("/reports/document","POST",JSON.stringify({kind,id}),{"Content-Type":"application/json"});
     if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
-    if(data.error)return showToast(data.error);
+    if(data.error)return showToast(kind==="bill" ? "Bill saved. " + data.error : data.error);
     const phone=normalizeRetailWhatsAppPhoneNumber(data.phone);
-    if(!phone)return showToast("Save a single valid WhatsApp number first.");
+    if(!phone)return showToast(kind==="bill" ? "Bill saved. Check the customer’s WhatsApp number before sharing." : "Save a single valid WhatsApp number first.");
     const doc=data.document;
+    if(kind==="bill" && (doc?.id!==id || doc.outlet_id!==outlet || doc.balance_verified!==true ||
+        !Number.isFinite(doc.party_balance) || !Number.isFinite(doc.old_balance) ||
+        !matchesRetailBill(doc,currentRetailBill,id))){
+      return showToast("Bill or ledger changed. Reopen the saved bill before sharing.");
+    }
     const message=kind==="bill"?getRetailBillShareText(doc):kind==="receipt"?getPaymentReceiptShareText(doc):
       [doc.type+" · "+doc.date,data.party,doc.number?"Bill "+doc.number:"",doc.category,
        doc.item+" · "+doc.nag+" NAG · "+doc.kg+" kg × Rs "+doc.rate,
        "Amount Rs "+formatBillMoney(doc.total),"Previous balance Rs "+formatBillMoney(doc.old_balance),
        doc.active_balance == null ? "" : "Active Balance: Rs "+formatBillMoney(doc.active_balance)].filter(Boolean).join("\n");
-    if(!confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message))return;
+    if(kind==="bill"){
+      currentRetailBill.party_balance=doc.party_balance;
+      currentRetailBill.old_balance=doc.old_balance;
+      currentRetailBill.balance_verified=true;
+      renderRetailPreview(currentRetailBill);
+    }
+    if(!confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message)){
+      if(kind==="bill")showToast("Bill "+doc.bill_number+" is saved. WhatsApp cancelled.");
+      return;
+    }
+    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
     const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"});
     if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
     if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
+    if(kind==="bill" && popup?.closed)return showToast("WhatsApp closed. The verified bill is saved.");
     opened=openRetailWhatsAppConversation(phone,message,popup);
     if(opened)showToast("Check the WhatsApp chat and press Send. Delivery is unconfirmed.");
+    return opened;
   }catch{showToast("Unable to verify saved document.");}
   finally{if(!opened)popup?.close();}
 }
-async function sendCurrentRetailBill(){
-  const bill=currentRetailBill;
-  if(!bill || bill.local_only || retailDraftDirty || !isCurrentRetailBillForActiveMode())
-    return showToast("Save and sync the bill before sharing.");
-  return shareSavedDocument("bill",bill.id,()=>bill===currentRetailBill&&!retailDraftDirty);
+async function sendCurrentRetailBill() {
+  if (sharingRetailBill || savingBill || thermalPrintBusy || syncingBills) {
+    return showToast("Billing is busy. Wait for verification to finish.");
+  }
+  const mode = retailBillingMode;
+  const form = retailField(mode, "date");
+  const outlet = getSelectedOutletId(), token = getAuthToken();
+  const original = currentRetailBill;
+  if (!outlet || outlet === "ALL" || mode === "payment" ||
+      (original && (original.outlet_id !== outlet || !isCurrentRetailBillForActiveMode()))) {
+    return showToast("Open the bill in its original outlet before sharing.");
+  }
+  if (original?.local_only && (retailDraftDirty || !original.request_id)) {
+    return showToast("Review this pending bill in Sync Now before sharing. Do not re-enter it.");
+  }
+  const needsSave = !original || retailDraftDirty;
+  if (needsSave && !buildRetailBillFromForm(mode).customer_name) {
+    return showToast("Select a customer before saving for WhatsApp.");
+  }
+  const active = () => mode === retailBillingMode && form === retailField(mode, "date") &&
+    outlet === getSelectedOutletId() && token === getAuthToken();
+  const panel = document.getElementById("retailSalesSection");
+  const button = document.getElementById("retailWhatsApp");
+  sharingRetailBill = true;
+  let popup, opened = false;
+  try {
+    if (panel) panel.inert = true;
+    if (button) button.disabled = true;
+    // Reserve the tab during the click so the browser accepts the later navigation.
+    popup = window.open("about:blank", "_blank");
+    if (popup && !popup.closed) {
+      popup.opener = null;
+      if (popup.document?.body) popup.document.body.textContent = "Verifying bill. Return to KNP to review the recipient and amount.";
+      window.focus?.();
+    }
+    let bill = original;
+    if (original?.local_only) {
+      // Retry only this bill, using its original idempotency key even after a lost response.
+      const result = await apiCall("/retail-bills", "POST", retailPayload(original),
+        {"Content-Type":"application/json"});
+      if (!confirmedRetailBill(result, original, original.request_id)) {
+        return showToast("Bill still pending. Check Sync Now. Do not re-enter it.");
+      }
+      removePendingCopy(original);
+      if (!active() || currentRetailBill !== original || retailDraftDirty) return;
+      bill = result.bill;
+      billRequest = null;
+      populateRetailFormFromBill(bill);
+      rememberRetailBillInHistory(bill);
+      renderRetailOfflineBanner();
+    } else if (needsSave) {
+      bill = await submitRetailBill({stillActive: () => active() && currentRetailBill === original});
+    }
+    const unchanged = () => active() && currentRetailBill === bill && !retailDraftDirty;
+    if (!bill?.id || bill.local_only || !unchanged()) return;
+    opened = await shareSavedDocument("bill", bill.id, unchanged, popup);
+  } catch (error) {
+    showToast("Could not verify the bill. Check Recent Retail Bills or Sync Now before retrying.");
+  } finally {
+    if (panel) panel.inert = false;
+    if (button) button.disabled = false;
+    sharingRetailBill = false;
+    if (!opened && !popup?.closed) popup?.close();
+  }
 }
 
 function printCurrentPaymentReceipt() {
@@ -2983,10 +3068,14 @@ function retailPayload(bill) {
 }
 
 function confirmedRetailBill(response, draft, expectedId) {
-  const bill = response?.bill;
+  return !response?.error && response?.status === "success" && response.verified === true &&
+    matchesRetailBill(response.bill, draft, expectedId);
+}
+
+function matchesRetailBill(bill, draft, expectedId) {
   const same = (a,b) => typeof a === "number" && b != null && b !== "" &&
     Math.abs(Number(a) - Number(b)) < 0.000001;
-  if (response?.error || !expectedId || response?.status !== "success" || response.verified !== true ||
+  if (!expectedId || !draft ||
       bill?.id !== expectedId || !String(bill.bill_number || "").trim() || !draft.outlet_id ||
       (!draft.request_id && bill.bill_number !== draft.bill_number) ||
       bill.outlet_id !== draft.outlet_id || bill.date !== draft.date ||
@@ -3074,7 +3163,7 @@ function reviewUnassignedBills() {
 
 let syncingBills = false;
 async function syncPendingRetailBills(silent = false) {
-  if (syncingBills || savingBill) return;
+  if (syncingBills || savingBill || sharingRetailBill) return;
   syncingBills = true;
   try {
     if (!navigator.onLine) return;
