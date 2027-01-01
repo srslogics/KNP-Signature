@@ -2292,32 +2292,59 @@ function normalizeRetailWhatsAppPhoneNumber(value) {
   return digits.length >= 11 && digits.length <= 15 ? digits : "";
 }
 
-function openRetailWhatsAppConversation(phone, message, pendingWindow = null) {
-  const normalizedPhone = normalizeRetailWhatsAppPhoneNumber(phone);
-  if (!normalizedPhone) {
-    if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
-    showToast("Valid WhatsApp number not found for this party");
-    return false;
+// Navigate only after the final verification. Never put a waiting tab in front of KNP.
+function openVerifiedWhatsApp(target, valid, label) {
+  if (!valid()) return false;
+  let chat;
+  try { chat = window.open(target, "_blank"); } catch { /* Browser requires a direct click. */ }
+  if (chat) {
+    try { chat.opener = null; } catch { /* Already isolated by the browser. */ }
+    return true;
   }
 
-  const target = `https://wa.me/${normalizedPhone}?text=${encodeURIComponent(message)}`;
-  if (pendingWindow && !pendingWindow.closed) {
-    pendingWindow.opener = null;
-    pendingWindow.location.replace(target);
-  } else {
-    window.location.href = target;
-  }
-  return true;
+  // A slow verification may outlast the browser's popup allowance. Keep KNP open.
+  const dialog = document.createElement("dialog");
+  const title = document.createElement("h3");
+  title.textContent = "Open WhatsApp";
+  const detail = document.createElement("p");
+  detail.textContent = label;
+  const link = document.createElement("a");
+  link.href = target;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Open WhatsApp";
+  link.onclick = event => {
+    if (!valid()) {
+      event.preventDefault();
+      showToast("Selection changed. Review again.");
+    }
+    dialog.close();
+  };
+  const cancel = document.createElement("button");
+  cancel.textContent = "Cancel";
+  cancel.onclick = () => dialog.close();
+  dialog.append(title, detail, link, cancel);
+  dialog.className = "whatsapp-launch";
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  return false;
 }
 
-async function shareSavedDocument(kind,id,unchanged,popup=undefined){
+function openRetailWhatsAppConversation(phone, message, valid) {
+  const normalizedPhone = normalizeRetailWhatsAppPhoneNumber(phone);
+  if (!normalizedPhone) return false;
+  return openVerifiedWhatsApp("https://wa.me/" + normalizedPhone + "?text=" + encodeURIComponent(message),
+    valid, "Message verified for +" + normalizedPhone + ". Choose Open WhatsApp to continue.");
+}
+
+async function shareSavedDocument(kind,id,unchanged){
   if(!id)return showToast("Save the document before sharing.");
   const outlet=getSelectedOutletId(),token=getAuthToken();
-  if(popup===undefined)popup=window.open("about:blank","_blank");
-  let opened=false;
+  const valid=()=>unchanged() && outlet===getSelectedOutletId() && token===getAuthToken();
   try{
     const data=await apiCall("/reports/document","POST",JSON.stringify({kind,id}),{"Content-Type":"application/json"});
-    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
+    if(!valid())return;
     if(data.error)return showToast(kind==="bill" ? "Bill saved. " + data.error : data.error);
     const phone=normalizeRetailWhatsAppPhoneNumber(data.phone);
     if(!phone)return showToast(kind==="bill" ? "Bill saved. Check the customer’s WhatsApp number before sharing." : "Save a single valid WhatsApp number first.");
@@ -2342,16 +2369,14 @@ async function shareSavedDocument(kind,id,unchanged,popup=undefined){
       if(kind==="bill")showToast("Bill "+doc.bill_number+" is saved. WhatsApp cancelled.");
       return;
     }
-    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
+    if(!valid())return;
     const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"});
     if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
-    if(!unchanged()||outlet!==getSelectedOutletId()||token!==getAuthToken())return;
-    if(kind==="bill" && popup?.closed)return showToast("WhatsApp closed. The verified bill is saved.");
-    opened=openRetailWhatsAppConversation(phone,message,popup);
+    if(!valid())return;
+    const opened=openRetailWhatsAppConversation(phone,message,valid);
     if(opened)showToast("Check the WhatsApp chat and press Send. Delivery is unconfirmed.");
     return opened;
   }catch{showToast("Unable to verify saved document.");}
-  finally{if(!opened)popup?.close();}
 }
 async function sendCurrentRetailBill() {
   if (sharingRetailBill || savingBill || thermalPrintBusy || syncingBills) {
@@ -2377,17 +2402,9 @@ async function sendCurrentRetailBill() {
   const panel = document.getElementById("retailSalesSection");
   const button = document.getElementById("retailWhatsApp");
   sharingRetailBill = true;
-  let popup, opened = false;
   try {
     if (panel) panel.inert = true;
     if (button) button.disabled = true;
-    // Reserve the tab during the click so the browser accepts the later navigation.
-    popup = window.open("about:blank", "_blank");
-    if (popup && !popup.closed) {
-      popup.opener = null;
-      if (popup.document?.body) popup.document.body.textContent = "Verifying bill. Return to KNP to review the recipient and amount.";
-      window.focus?.();
-    }
     let bill = original;
     if (original?.local_only) {
       // Retry only this bill, using its original idempotency key even after a lost response.
@@ -2408,14 +2425,13 @@ async function sendCurrentRetailBill() {
     }
     const unchanged = () => active() && currentRetailBill === bill && !retailDraftDirty;
     if (!bill?.id || bill.local_only || !unchanged()) return;
-    opened = await shareSavedDocument("bill", bill.id, unchanged, popup);
+    await shareSavedDocument("bill", bill.id, unchanged);
   } catch (error) {
     showToast("Could not verify the bill. Check Recent Retail Bills or Sync Now before retrying.");
   } finally {
     if (panel) panel.inert = false;
     if (button) button.disabled = false;
     sharingRetailBill = false;
-    if (!opened && !popup?.closed) popup?.close();
   }
 }
 

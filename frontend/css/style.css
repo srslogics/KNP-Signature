@@ -4326,3 +4326,16 @@ button:focus-visible {
 .report-pages section {padding:10px;background:#eef4f1;margin:10px 0}
 .report-pages button {margin:8px 6px 2px 0}
 @media print {thead{display:table-header-group} tr{break-inside:avoid} .daily-sheet-toolbar-actions,.section-head-actions{display:none!important}}
+
+.whatsapp-launch {
+  width: min(360px, 88vw);
+  padding: 24px;
+  border: 0;
+  border-radius: 14px;
+  color: #19332b;
+  margin: auto;
+}
+.whatsapp-launch::backdrop { background: rgba(10, 30, 24, .5); }
+.whatsapp-launch p { margin: 12px 0 20px; overflow-wrap: anywhere; }
+.whatsapp-launch a { display: inline-block; background: #27694f; color: white; padding: 12px; border-radius: 8px; }
+.whatsapp-launch button { margin-left: 8px; background: #edf3f0; color: #244537; }

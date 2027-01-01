@@ -214,7 +214,6 @@ async function reviewReport(){
           const check=()=>valid() && confirm('Share page '+(i+1)+' of '+files.length+' with '+title+'? Check the chat before sending.');
           addReportElement(section,'button','WhatsApp',()=>run(async()=>{
             if(!check()){notice.textContent='Cancelled';return;}
-            const popup=window.open('about:blank','_blank');
             let copied=false;
             const checked=load('json','whatsapp');
             try{
@@ -223,13 +222,11 @@ async function reviewReport(){
                 copied=true;
               }
             }catch{}
-            try{
-              await checked;
-              if(!valid())throw Error('Selection changed.');
-              if(!copied)reportDownload(file);
-              if(popup){popup.opener=null;popup.location.replace('https://wa.me/'+phone);}
-              notice.textContent=(popup?'Check the recipient. ':'Open WhatsApp manually. ')+(copied?'Paste the copied image.':'Attach the downloaded page.');
-            }catch(e){popup?.close();throw e;}
+            await checked;
+            if(!valid())throw Error('Selection changed.');
+            if(!copied)reportDownload(file);
+            notice.textContent='Check the recipient. '+(copied?'Paste the copied image.':'Attach the downloaded page.');
+            openVerifiedWhatsApp('https://wa.me/'+phone,valid,title+' · '+notice.textContent);
           }));
           if(navigator.canShare?.({files:[file]})){
             addReportElement(section,'button','Share on device',()=>run(async()=>{

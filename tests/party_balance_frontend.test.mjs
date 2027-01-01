@@ -439,7 +439,7 @@ function whatsapp(api) {
     return api ? api(path,payload,result) : result;
   });
   app.document.querySelector=()=>null;
-  app.window={open:()=>({close(){this.closed=true;},location:{replace:url=>sent.push(url)}})};
+  app.window={open:url=>{sent.push(url);return {};}};
   app.getAuthToken=()=>'test';
   app.formatDisplayDate=x=>x;
   app.confirm=text=>{reviews.push(text);return true;};
