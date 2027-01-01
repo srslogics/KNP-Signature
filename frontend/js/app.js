@@ -1152,7 +1152,7 @@ function loadPage(page) {
                 <div class="report-actions retail-actions">
                   <button type="button" onclick="saveRetailBill({ autoStartNext: true })"><i data-lucide="save"></i><span>Save Bill</span></button>
                   <button type="button" onclick="printCurrentRetailBill()"><i data-lucide="printer"></i><span>Print</span></button>
-                  <button type="button" id="retailWhatsApp" title="Save, verify and review on WhatsApp" onclick="sendCurrentRetailBill()"><i data-lucide="message-circle"></i><span>WhatsApp</span></button>
+                  <button type="button" id="retailWhatsApp" title="Save, verify and open WhatsApp" onclick="sendCurrentRetailBill()"><i data-lucide="message-circle"></i><span>WhatsApp</span></button>
                 </div>
               </div>
 

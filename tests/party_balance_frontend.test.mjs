@@ -454,7 +454,8 @@ test('WhatsApp saves once on double click, verifies twice, then reuses the saved
   assert.equal(calls[2].payload.revision,'verified');
   assert.equal(sent.length,1);
   assert.match(decodeURIComponent(sent[0]),/Active Balance: Rs 2220.00/);
-  assert.match(reviews[0],/Old Balance: Rs 1700.00/);
+  assert.equal(reviews.length,0);
+  assert.match(decodeURIComponent(sent[0]),/Old Balance: Rs 1700.00/);
   await app.sendCurrentRetailBill();
   assert.equal(sent.length,2);
   assert.equal(calls.filter(c=>c.path==='/retail-bills').length,1);
@@ -476,18 +477,16 @@ test('a dropped save response retries only the same pending bill ID',async()=>{
   assert.deepEqual(Array.from(app.getPendingRetailBills(),b=>b.request_id),['other']);
 });
 
-test('cancelled sharing keeps the verified bill, edits update it in place',async()=>{
+test('direct sharing keeps the verified bill, edits update it in place',async()=>{
   const {app,calls,sent}=whatsapp();
-  app.confirm=()=>false;
   await app.sendCurrentRetailBill();
-  assert.equal(sent.length,0);
+  assert.equal(sent.length,1);
   vm.runInContext('retailDraftDirty=true',app);
   app.buildRetailBillFromForm=()=>({...draft,bill_number:'21'});
-  app.confirm=()=>true;
   await app.sendCurrentRetailBill();
   assert.deepEqual(calls.filter(c=>c.path.startsWith('/retail')).map(c=>[c.path,c.method]),
     [['/retail-bills','POST'],['/retail-bills/key','PUT']]);
-  assert.equal(sent.length,1);
+  assert.equal(sent.length,2);
 });
 
 test('never opens WhatsApp on a mismatch, failed verification, missing number or changed outlet',async()=>{
@@ -508,4 +507,17 @@ test('never opens WhatsApp on a mismatch, failed verification, missing number or
     await app.sendCurrentRetailBill();
     assert.equal(sent.length,0,change);
   }
+});
+
+test('verified receipt goes directly to WhatsApp without a review or duplicate click',async()=>{
+  const {app,sent,reviews}=whatsapp();
+  const receipt={id:'r',receipt_number:'59',party_name:'Example',outlet_id:'one',amount:25000,
+    direction:'RECEIVED',old_balance:66110.39,balance_after:41110.39,balance_verified:true};
+  app.saved=receipt;
+  vm.runInContext('currentPaymentReceipt=saved',app);
+  app.apiCall=async()=>({document:receipt,revision:'ok',phone:'9000000000'});
+  await Promise.all([app.sendCurrentPaymentReceipt(),app.sendCurrentPaymentReceipt()]);
+  assert.equal(reviews.length,0);
+  assert.equal(sent.length,1);
+  assert.match(decodeURIComponent(sent[0]),/Active Balance: Rs 41110.39/);
 });

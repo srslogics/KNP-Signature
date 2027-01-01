@@ -70,7 +70,7 @@ async function apiCall(url, method = "GET", body = null, headers = {}, apiOption
 }
 
 async function requestApi(url, method, body, headers, apiOptions) {
-    const shouldShowLoader = apiOptions.loader === true || method !== "GET";
+    const shouldShowLoader = !apiOptions.backgroundShare && (apiOptions.loader === true || method !== "GET");
     const useCache = apiOptions.cache === true && method === "GET";
     const cacheKey = cacheKeyFor(method, url);
     const generation = cacheGeneration;

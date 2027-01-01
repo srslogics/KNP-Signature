@@ -1716,7 +1716,7 @@ async function submitRetailBill(options) {
   let data;
   try {
     data = await apiCall(isEditing ? '/retail-bills/' + id : '/retail-bills',
-      isEditing ? "PUT" : "POST", retailPayload(draft), {"Content-Type":"application/json"});
+      isEditing ? "PUT" : "POST", retailPayload(draft), {"Content-Type":"application/json"}, {backgroundShare:sharingRetailBill});
   } catch (error) {
     console.warn("Bill confirmation unavailable", error);
   }
@@ -1761,7 +1761,7 @@ async function submitRetailBill(options) {
     retailBillCompleted = true;
     renderRetailPreview(currentRetailBill);
     renderRetailOfflineBanner();
-    showToast(`Retail bill ${currentRetailBill.bill_number} ${isEditing ? "updated" : "saved"} and verified`);
+    if (!sharingRetailBill) showToast(`Retail bill ${currentRetailBill.bill_number} ${isEditing ? "updated" : "saved"} and verified`);
     rememberRetailBillInHistory(currentRetailBill);
     if (retailBillingMode === "dressed") await loadDressedStock(true);
     if (autoStartNext) startNextRetailBill();
@@ -2181,6 +2181,7 @@ function renderSavedDressedStock(entries) {
 }
 
 async function openRetailBill(billId) {
+  if (sharingRetailBill) return;
   try {
     if (String(billId).startsWith("local-")) {
       const localBill = getPendingRetailBills().find(bill => bill.id === billId);
@@ -2302,6 +2303,13 @@ function openVerifiedWhatsApp(target, valid, label) {
     return true;
   }
 
+  if (!label) {
+    // Popup blocked after a slow save. The verified document is already persisted.
+    if (!valid()) return false;
+    window.location.assign(target);
+    return true;
+  }
+
   // A slow verification may outlast the browser's popup allowance. Keep KNP open.
   const dialog = document.createElement("dialog");
   const title = document.createElement("h3");
@@ -2335,7 +2343,7 @@ function openRetailWhatsAppConversation(phone, message, valid) {
   const normalizedPhone = normalizeRetailWhatsAppPhoneNumber(phone);
   if (!normalizedPhone) return false;
   return openVerifiedWhatsApp("https://wa.me/" + normalizedPhone + "?text=" + encodeURIComponent(message),
-    valid, "Message verified for +" + normalizedPhone + ". Choose Open WhatsApp to continue.");
+    valid);
 }
 
 async function shareSavedDocument(kind,id,unchanged){
@@ -2343,7 +2351,7 @@ async function shareSavedDocument(kind,id,unchanged){
   const outlet=getSelectedOutletId(),token=getAuthToken();
   const valid=()=>unchanged() && outlet===getSelectedOutletId() && token===getAuthToken();
   try{
-    const data=await apiCall("/reports/document","POST",JSON.stringify({kind,id}),{"Content-Type":"application/json"});
+    const data=await apiCall("/reports/document","POST",JSON.stringify({kind,id}),{"Content-Type":"application/json"},{backgroundShare:true});
     if(!valid())return;
     if(data.error)return showToast(kind==="bill" ? "Bill saved. " + data.error : data.error);
     const phone=normalizeRetailWhatsAppPhoneNumber(data.phone);
@@ -2354,6 +2362,15 @@ async function shareSavedDocument(kind,id,unchanged){
         !matchesRetailBill(doc,currentRetailBill,id))){
       return showToast("Bill or ledger changed. Reopen the saved bill before sharing.");
     }
+    if(kind==="receipt" && (doc?.id!==id || doc.outlet_id!==outlet || doc.balance_verified!==true ||
+        !Number.isFinite(doc.balance_after) || !Number.isFinite(doc.old_balance) ||
+        doc.party_name!==currentPaymentReceipt.party_name || doc.amount!==currentPaymentReceipt.amount ||
+        doc.direction!==currentPaymentReceipt.direction)){
+      return showToast("Receipt changed. Reopen it before sharing.");
+    }
+    const savedPhone=kind==="bill"?currentRetailBill.customer_phone:kind==="receipt"?currentPaymentReceipt.party_phone:null;
+    if(savedPhone && normalizeRetailWhatsAppPhoneNumber(savedPhone)!==phone)
+      return showToast("Customer number changed. Check the saved phone number before sharing.");
     const message=kind==="bill"?getRetailBillShareText(doc):kind==="receipt"?getPaymentReceiptShareText(doc):
       [doc.type+" · "+doc.date,data.party,doc.number?"Bill "+doc.number:"",doc.category,
        doc.item+" · "+doc.nag+" NAG · "+doc.kg+" kg × Rs "+doc.rate,
@@ -2365,17 +2382,12 @@ async function shareSavedDocument(kind,id,unchanged){
       currentRetailBill.balance_verified=true;
       renderRetailPreview(currentRetailBill);
     }
-    if(!confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message)){
-      if(kind==="bill")showToast("Bill "+doc.bill_number+" is saved. WhatsApp cancelled.");
-      return;
-    }
+    if(kind==="entry" && !confirm("Review WhatsApp recipient "+data.party+" (+"+phone+")\n\n"+message))return;
     if(!valid())return;
-    const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"});
+    const checked=await apiCall("/reports/document","POST",JSON.stringify({kind,id,revision:data.revision}),{"Content-Type":"application/json"},{backgroundShare:true});
     if(checked.error||!data.revision||checked.revision!==data.revision)return showToast("Document changed. Review again.");
     if(!valid())return;
-    const opened=openRetailWhatsAppConversation(phone,message,valid);
-    if(opened)showToast("Check the WhatsApp chat and press Send. Delivery is unconfirmed.");
-    return opened;
+    return openRetailWhatsAppConversation(phone,message,valid);
   }catch{showToast("Unable to verify saved document.");}
 }
 async function sendCurrentRetailBill() {
@@ -2409,7 +2421,7 @@ async function sendCurrentRetailBill() {
     if (original?.local_only) {
       // Retry only this bill, using its original idempotency key even after a lost response.
       const result = await apiCall("/retail-bills", "POST", retailPayload(original),
-        {"Content-Type":"application/json"});
+        {"Content-Type":"application/json"}, {backgroundShare:true});
       if (!confirmedRetailBill(result, original, original.request_id)) {
         return showToast("Bill still pending. Check Sync Now. Do not re-enter it.");
       }
@@ -2457,10 +2469,17 @@ function getPaymentReceiptShareText(receipt) {
   return lines.join("\n");
 }
 
+let sharingPaymentReceipt = false;
 async function sendCurrentPaymentReceipt(){
+  if(sharingPaymentReceipt || savingReceipt)return;
   const receipt=currentPaymentReceipt;
   if(!receipt||paymentReceiptDraftDirty)return showToast("Save the receipt before sharing.");
-  return shareSavedDocument("receipt",receipt.id,()=>receipt===currentPaymentReceipt&&!paymentReceiptDraftDirty);
+  sharingPaymentReceipt = true;
+  try {
+    return await shareSavedDocument("receipt",receipt.id,()=>receipt===currentPaymentReceipt&&!paymentReceiptDraftDirty);
+  } finally {
+    sharingPaymentReceipt = false;
+  }
 }
 
 function resetPaymentReceiptForm() {
@@ -2491,6 +2510,7 @@ function resetPaymentReceiptForm() {
 }
 
 function resetRetailForm(refreshNumber = true) {
+  if (sharingRetailBill) return;
   const draftHasItems = collectRetailItemsFromForm(isCombinedRetailBillingPage() ? "regular" : retailBillingMode).length > 0;
   if (draftHasItems && !retailBillCompleted) {
     showToast("Save or print this bill before starting a new one");

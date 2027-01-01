@@ -31,22 +31,23 @@ with sync_playwright() as driver:
             page.fill('#retailRegularRows .retail'+field,value)
         reviews=[]
         writes=[]
-        tabs_at_review=[]
         page.evaluate("""() => {
             const open = window.open.bind(window);
             window.targets = [];
+            window.shareLoaders = 0;
+            const show = window.showLoading;
+            window.showLoading = (...args) => {
+              if (sharingRetailBill) window.shareLoaders++;
+              return show(...args);
+            };
             window.open = (url,...options) => {
               window.targets.push(url);
               return window.blockPopup ? null : open(url,...options);
             };
         }""")
         def review(dialog):
-            tabs_at_review.append(len(context.pages))
             reviews.append(dialog.message)
-            if len(reviews)==1:
-                dialog.dismiss()
-            else:
-                dialog.accept()
+            dialog.dismiss()
         page.on("dialog",review)
         page.on("request",lambda req:writes.append(req.post_data_json) if req.url.endswith('/api/retail-bills') and req.method=='POST' else None)
         if width==390:
@@ -59,34 +60,28 @@ with sync_playwright() as driver:
             page.click('#retailWhatsApp')
             page.locator("#retailOfflineBanner").get_by_text("Sync Now",exact=True).wait_for()
             assert not reviews
-        page.click('#retailWhatsApp')
-        page.get_by_text("WhatsApp cancelled.",exact=False).wait_for()
         assert page.evaluate("window.targets")==[] and context.pages==[page]
-        for attempt in range(2):
-            if attempt==1:
-                page.evaluate("window.blockPopup=true")
-            with context.expect_page(timeout=6000) as tab:
-                page.click('#retailWhatsApp')
-                if attempt==1:
-                    page.get_by_role("link",name="Open WhatsApp").click()
-            popup=tab.value
-            try:
-                popup.wait_for_url(root+'sharing-disabled/**',timeout=6000,wait_until="commit")
-            except Exception:
-                print(errors,reviews,page.locator('body').inner_text()[-550:])
-                raise
-            message=parse_qs(urlparse(popup.url).query)['text'][0]
-            assert 'Active Balance: Rs 3048.71' in message and name in message
-            popup.close()
-        assert len(writes)==(2 if width==390 else 1) and len(reviews)==3 and not errors,(len(writes),errors)
-        assert len({w["request_id"] for w in writes})==1
+        with context.expect_page(timeout=6000) as tab:
+            page.click('#retailWhatsApp')
+        popup=tab.value
+        popup.wait_for_url(root+'sharing-disabled/**',timeout=6000,wait_until="commit")
+        message=parse_qs(urlparse(popup.url).query)['text'][0]
+        assert 'Active Balance: Rs 3048.71' in message and name in message
+        popup.close()
+        assert not reviews and not errors,(reviews,errors)
+        assert page.evaluate("window.shareLoaders")==0
+        targets=page.evaluate("window.targets")
+        assert len(targets)==1 and targets[0].startswith('/sharing-disabled/'),targets
         report=page.evaluate("""name => apiCall('/reports/export?report_type=ledger&file_format=json&party='+encodeURIComponent(name))""",name)
         assert len(report['rows'])==2 and report['rows'][-1]['Active Balance']==3048.71
-        assert reviews[0]==reviews[1]==reviews[2]
-        assert tabs_at_review==[1,1,1],tabs_at_review
-        targets=page.evaluate("window.targets")
-        assert len(targets)==2 and all(url.startswith('/sharing-disabled/') for url in targets),targets
+        page.evaluate("window.blockPopup=true")
+        page.click('#retailWhatsApp')
+        page.wait_for_url(root+'sharing-disabled/**',timeout=6000)
+        assert parse_qs(urlparse(page.url).query)['text'][0]==message
+        assert len(writes)==(2 if width==390 else 1) and not reviews and not errors,(len(writes),errors)
+        assert len({w["request_id"] for w in writes})==1
+        page.go_back()
         page.evaluate("fetch('/api/auth/logout',{method:'POST',headers:buildReportHeaders()}).then(r=>r.status)")
         context.close()
-        print('Verified one save, two reviewed handoffs',width)
+        print('Verified direct opening and blocked-popup fallback without confirmation',width)
     browser.close()
